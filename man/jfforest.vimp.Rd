@@ -68,6 +68,10 @@ Kullback-Leibler loss, regardless of \code{state_weights} used during fitting.
 Censoring weights from the unperturbed leaf assignments are retained
 when evaluating perturbed predictions.
 
+Variable importance is not yet available for multi-state forests fitted to
+left-truncated data (see \code{\link[=jfforest]{jfforest()}}), because the underlying censoring
+weights do not yet account for delayed entry.
+
 The forest must have OOB observations; sampling without replacement at
 \code{sample_rate = 1} leaves none. Survival concordance also needs comparable
 survival pairs, and probability scores need observed event times.

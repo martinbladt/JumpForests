@@ -121,6 +121,9 @@ Data::Data(List jump_data, uint8_t max_response_length, uint8_t num_states, Data
     
     // fill the response vectors if response variables are supplied
     if (!jump_data.isNULL() || jump_data.size() != 0) {
+        if (static_cast<size_t>(jump_data.size()) != num_obs) {
+            throw runtime_error("The jump data and the feature data must contain the same number of observations");
+        }
         times.assign(num_obs * max_response_length, 0);
         states.assign(num_obs * max_response_length, 0);
         last_observed_times.assign(num_obs, 0);
@@ -130,17 +133,35 @@ Data::Data(List jump_data, uint8_t max_response_length, uint8_t num_states, Data
             vector<double> obs_times = as<vector<double>>(obs[0]);
             vector<uint8_t> obs_states = as<vector<uint8_t>>(obs[1]);
             size_t response_length = obs_times.size();
+            // the R front end validates the paths; these checks only protect the flattened arrays below
+            if (response_length == 0 || response_length != obs_states.size() || response_length > max_response_length) {
+                throw runtime_error("Invalid multi-state trajectory for observation " + to_string(i + 1) +
+                                    ": times and states must be non-empty, of equal length and at most max_response_length long");
+            }
             for (size_t j = 0; j < response_length; ++j) {
+                // state 0 marks padding in the flattened arrays, and every state indexes arrays of length num_states
+                if (obs_states[j] == 0 || obs_states[j] > num_states) {
+                    throw runtime_error("Invalid state in the multi-state trajectory for observation " + to_string(i + 1) +
+                                        ": states must be integers between 1 and " + to_string(static_cast<size_t>(num_states)));
+                }
                 times[i * max_response_length + j] = obs_times[j];
                 states[i * max_response_length + j] = obs_states[j];
             }
 
-            // save last observed times and the state at the censoring time separately (eases calculations)
-            if (response_length >= 2) {
-                last_observed_times[i] = i * max_response_length + response_length - 1;
-                if (static_cast<uint8_t>(INTEGER(obs[1])[response_length - 1]) == static_cast<uint8_t>(INTEGER(obs[1])[response_length - 2])) {
-                    censoring_states[i] = static_cast<uint8_t>(obs_states[response_length - 1]); // static_cast<uint8_t>(obs_states[response_length - 1]);
-                }
+            // the first time is the entry time; a positive entry time means that the trajectory is left-truncated
+            if (obs_times[0] > 0) {
+                left_truncated = true;
+            } else {
+                ++num_zero_entries;
+            }
+
+            /*
+              save last observed times and the state at the censoring time separately (eases calculations). A trajectory
+              with a single entry starts in an absorbing state, and its last observed time is its own entry time
+            */
+            last_observed_times[i] = i * max_response_length + response_length - 1;
+            if (response_length >= 2 && obs_states[response_length - 1] == obs_states[response_length - 2]) {
+                censoring_states[i] = obs_states[response_length - 1];
             }
         }
         // we should not need response names for multi-states
@@ -252,8 +273,9 @@ vector<bool> Data::computeStateIndicators(const vector<size_t>& response_event_t
                 at_risk[t * num_states + j] = at_risk[j] - censoring_contribution[t * num_states + j] + jump_contributions[j];
             }
         }
-        // now update the bool vector result
-        for (size_t t = 0; t < num_unique_event_times; ++t) {
+        // now update the bool vector result (the state is not observed before a left-truncated trajectory enters)
+        size_t entry_time_id = response_event_time_ids[i * max_response_length];
+        for (size_t t = entry_time_id; t < num_unique_event_times; ++t) {
             for (size_t j = 0; j < num_states; ++j) {
                 size_t at_risk_index = t * num_states + j;
                 result[i * num_unique_event_times * num_states + at_risk_index] = (bool) at_risk[at_risk_index];

@@ -25,7 +25,8 @@ jfforest(
   state_weights = NULL,
   fh_weights_a = NULL,
   fh_weights_b = NULL,
-  splitrule_par = NULL
+  splitrule_par = NULL,
+  initial_distribution = NULL
 )
 }
 \arguments{
@@ -41,7 +42,11 @@ factor, character, and logical features are treated as categorical.}
 classification and survival. For multi-state models, a list of lists (one for each
 observation), each containing two vectors, \code{"times"} (observed jump times) and
 \code{"states"} (the state occupied at the corresponding time). The states must be encoded
-as integers. Repetition of the final state indicates censoring.}
+as integers \verb{1, ..., K}. Repetition of the final state indicates censoring. The first
+time is the entry time: zero for an observation followed from time zero and the
+left-truncation time \code{L > 0} otherwise, with the state occupied at \code{L} as the first
+state. Times must be non-decreasing, and the first jump or censoring time must be
+strictly after the entry time. See the section on left truncation below.}
 
 \item{feature_data}{Feature data as a data.frame. Only required for multi-state models.}
 
@@ -137,6 +142,14 @@ negative-binomial size \eqn{k > 0} (default 1), Tweedie power
 \eqn{\xi \le 0} or \eqn{\xi \ge 1}, or Huber threshold
 \eqn{\delta > 0}. It is required for Tweedie and Huber and must be \code{NULL}
 for every other rule and model type. The default is \code{NULL}.}
+
+\item{initial_distribution}{Optional known initial distribution for
+multi-state models: a vector of probabilities, one per state in the order
+\verb{1, ..., num_states}, summing to one. It is used in every leaf instead of
+the estimated initial distribution (for example \code{c(1, 0, 0)} when every
+individual starts in state 1), also without left truncation. \code{NULL} (the
+default) estimates the initial distribution from the observations entering
+at time zero.}
 }
 \value{
 A fitted forest object as a list with class \code{jf_forest}. Use
@@ -155,3 +168,33 @@ prediction and error fields are initially \code{NULL}.
 \description{
 Fits a random forest for regression, classification, survival, or multi-state data.
 }
+\section{Left truncation}{
+
+Multi-state observations may enter after time zero (delayed entry). An
+observation with entry time \code{L} and censoring time \code{R} is at risk on
+\verb{(L, R]}, which is how the Nelson--Aalen estimators, the splitting rules
+and the leaf Kaplan--Meier estimators of the censoring distribution handle
+left truncation; censoring and truncation must be independent of the jump
+process given the features.
+
+The initial distribution in a leaf is estimated from the leaf's observations
+entering at time zero, as the share of them starting in each state. A leaf
+without such observations uses the estimate of its nearest ancestor which has
+some; for honest trees, only the estimation observations are used. If no
+training observation enters at time zero, the initial distribution cannot be
+estimated: \code{init.available} is then \code{FALSE} and initial distributions and
+occupation probabilities are unavailable unless \code{initial_distribution} is
+supplied. The fitted object reports \code{left.truncation}, \code{num.zero.entries},
+\code{init.available}, \code{initial.distribution} and \code{init.leaf.sources}, the number
+of leaves whose initial distribution is estimated, inherited from an ancestor,
+supplied or unavailable (summed over trees for forests). Forest predictions
+average the initial distributions of the trees whose leaves have one.
+
+Prediction errors and variable importance are not yet available for
+left-truncated data, since their inverse probability of censoring weights do
+not account for delayed entry; training errors are therefore not computed.
+The weighted splitting rules \code{"petoprentice"} and \code{"flemingharrington"}
+need some observation entering at time zero or a supplied
+\code{initial_distribution}.
+}
+

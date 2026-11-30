@@ -17,7 +17,8 @@ List JFCppTree(unsigned int tree_type, DataFrame df, unsigned int mtry, unsigned
                NumericVector splitrule_par);
 List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth,
                unsigned int nsplits, CharacterVector splitrule, bool honest, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, 
-               unsigned int seed, NumericVector state_weights = {}, size_t num_event_times = 0, NumericVector fh_weights_a = {}, NumericVector fh_weights_b = {});
+               unsigned int seed, NumericVector state_weights = {}, size_t num_event_times = 0, NumericVector fh_weights_a = {}, NumericVector fh_weights_b = {},
+               NumericVector initial_distribution = {});
 
 // prediction with trees
 void JFCppTreePredict(List& JFTree);
@@ -46,7 +47,7 @@ List JFCppForest(unsigned int tree_type, DataFrame df, unsigned int mtry, unsign
 List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth,
   unsigned int nsplits, CharacterVector splitrule, unsigned int ntrees, bool honest, bool swr, double sample_rate, bool double_bootstrap, NumericVector feature_indices, 
   LogicalVector categorical, NumericVector unique, unsigned int seed, unsigned int nworkers, bool save_predictions, NumericVector state_weights = {},
-  size_t num_event_times = 0, NumericVector fh_weights_a = {}, NumericVector fh_weights_b = {});
+  size_t num_event_times = 0, NumericVector fh_weights_a = {}, NumericVector fh_weights_b = {}, NumericVector initial_distribution = {});
 
 // predicting with forests
 void JFCppForestPredict(List& JFForest, bool compute_censoring = true, bool compute_initial = true);

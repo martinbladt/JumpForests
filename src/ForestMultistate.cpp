@@ -81,9 +81,11 @@ vector<uint8_t> observedStateIDsVIMP(const Data& data, const vector<size_t>& res
         if (censoring_states[i] != 0) {
             censoring_time_id = response_event_time_ids[last_observed_times[i]];
         }
+        // the state of a left-truncated trajectory is not observed before it enters (entry ID zero without truncation)
+        const size_t entry_time_id = response_event_time_ids[response_offset];
 
         // now move forward in the padded representation until the time of the event is found (if censoring has not occured)
-        for (size_t t = 0; t < num_event_times; ++t) {
+        for (size_t t = entry_time_id; t < num_event_times; ++t) {
             while (next_response_position < response_length) {
                 const size_t response_index = response_offset + next_response_position;
                 if (states[response_index] == states[response_index - 1]) {
@@ -111,11 +113,13 @@ vector<uint8_t> observedStateIDsVIMP(const Data& data, const vector<size_t>& res
 MultistateForest::MultistateForest(const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
                                    uint8_t num_states, bool save_predictions,
                                    shared_ptr<const vector<double>> fh_weights_a,
-                                   shared_ptr<const vector<double>> fh_weights_b) :
+                                   shared_ptr<const vector<double>> fh_weights_b,
+                                   shared_ptr<const vector<double>> supplied_initial_distribution) :
     save_predictions {save_predictions}, unique_event_times {unique_event_times},
     response_event_time_ids {response_event_time_ids}, num_unique_event_times {unique_event_times.size()},
     num_states {num_states}, dim {static_cast<size_t>(num_states) * num_states},
-    fh_weights_a {std::move(fh_weights_a)}, fh_weights_b {std::move(fh_weights_b)} {}
+    fh_weights_a {std::move(fh_weights_a)}, fh_weights_b {std::move(fh_weights_b)},
+    supplied_initial_distribution {std::move(supplied_initial_distribution)} {}
 
 // functions for growing multi-state forests
 //--------------------------------------------------------------------------------------
@@ -182,6 +186,7 @@ void MultistateForest::grow() {
     shared_ptr<const MultistateResponseData> response_data = prepareMultistateResponseData(
         *data, this->response_event_time_ids, num_unique_event_times, num_states);
     auto endpoint_ids = make_shared<vector<size_t>>(n, censoring_times->size());
+    auto entry_ids = make_shared<vector<size_t>>(n, 0);
     const vector<double>& response_times = data->getTimes();
     const vector<size_t>& last_observed_times = data->getLastObservedTimes();
     for (size_t observation = 0; observation < n; ++observation) {
@@ -189,8 +194,16 @@ void MultistateForest::grow() {
         (*endpoint_ids)[observation] = static_cast<size_t>(
             lower_bound(censoring_times->begin(), censoring_times->end(), endpoint) -
             censoring_times->begin());
+        // a left-truncated observation joins the censoring risk set at the first censoring-grid time after its entry
+        const double entry_time = data->getEntryTime(observation);
+        if (entry_time > 0) {
+            (*entry_ids)[observation] = static_cast<size_t>(
+                upper_bound(censoring_times->begin(), censoring_times->end(), entry_time) -
+                censoring_times->begin());
+        }
     }
     shared_ptr<const vector<size_t>> censoring_endpoint_ids = endpoint_ids;
+    shared_ptr<const vector<size_t>> censoring_entry_ids = entry_ids;
 
     size_t n_threads = this->nworkers;
     Rcout << "Growing forest using " << n_threads << " threads" << endl;
@@ -213,7 +226,8 @@ void MultistateForest::grow() {
             tree = make_unique<MultistateTree>(
                 unique_event_times, nullptr, std::move(bootstrap_indices), num_states,
                 save_predictions, vector<size_t>(), censoring_times, response_data,
-                censoring_endpoint_ids, fh_weights_a, fh_weights_b);
+                censoring_endpoint_ids, fh_weights_a, fh_weights_b,
+                supplied_initial_distribution, censoring_entry_ids);
         } 
         // for honest trees, we differ between double and single bootstrap
         else {
@@ -228,7 +242,8 @@ void MultistateForest::grow() {
                 tree = make_unique<MultistateTree>(
                     unique_event_times, nullptr, std::move(grow), num_states,
                     save_predictions, std::move(holdout), censoring_times, response_data,
-                    censoring_endpoint_ids, fh_weights_a, fh_weights_b);
+                    censoring_endpoint_ids, fh_weights_a, fh_weights_b,
+                supplied_initial_distribution, censoring_entry_ids);
 
             } else {
                 // if no double bootstrap, bootstrap the whole dataset and then split
@@ -238,7 +253,8 @@ void MultistateForest::grow() {
                 tree = make_unique<MultistateTree>(
                     unique_event_times, nullptr, std::move(partition.first), num_states,
                     save_predictions, std::move(partition.second), censoring_times, response_data,
-                    censoring_endpoint_ids, fh_weights_a, fh_weights_b);
+                    censoring_endpoint_ids, fh_weights_a, fh_weights_b,
+                supplied_initial_distribution, censoring_entry_ids);
             }
         }
 
@@ -304,6 +320,8 @@ vector<vector<double>> MultistateForest::computePredictions(bool compute_initial
         const size_t initial_offset = i * num_states;
         const size_t censoring_offset = i * num_unique_event_times;
         size_t num_oob_trees = 0;   // for keeping track of the number of trees where observation i is OOB
+        size_t num_initial_trees = 0;       // trees whose leaf has an initial distribution (all trees without truncation)
+        size_t num_oob_initial_trees = 0;   // ditto, restricted to the trees where observation i is OOB
 
         // compute the sum of all predictions for observation i
         for (size_t j = 0; j < ntrees; ++j) {
@@ -322,12 +340,19 @@ vector<vector<double>> MultistateForest::computePredictions(bool compute_initial
                 }
             }
 
+            // a leaf without entries at time zero in itself or any ancestor (NaN) does not contribute an initial distribution
             if (compute_initial) {
                 const vector<double>& tree_initial = tree->getInitDist()[leaf_id];
-                for (size_t state = 0; state < num_states; ++state) {
-                    predictions_init[initial_offset + state] += tree_initial[state];
+                if (!std::isnan(tree_initial[0])) {
+                    ++num_initial_trees;
                     if (is_oob) {
-                        oob_predictions_init[initial_offset + state] += tree_initial[state];
+                        ++num_oob_initial_trees;
+                    }
+                    for (size_t state = 0; state < num_states; ++state) {
+                        predictions_init[initial_offset + state] += tree_initial[state];
+                        if (is_oob) {
+                            oob_predictions_init[initial_offset + state] += tree_initial[state];
+                        }
                     }
                 }
             }
@@ -351,12 +376,22 @@ vector<vector<double>> MultistateForest::computePredictions(bool compute_initial
             }
         }
 
-        // normalise and save initial distribution predictions
+        /*
+          normalise and save initial distribution predictions, averaging over the trees with an initial distribution.
+          As for the other OOB predictions, an observation without OOB trees keeps zeros; NaN marks an observation whose
+          (OOB) trees all lack an initial distribution
+        */
         if (compute_initial) {
             for (size_t state = 0; state < num_states; ++state) {
-                predictions_init[initial_offset + state] /= ntrees;
-                if (num_oob_trees > 0) {
-                    oob_predictions_init[initial_offset + state] /= num_oob_trees;
+                if (num_initial_trees > 0) {
+                    predictions_init[initial_offset + state] /= num_initial_trees;
+                } else {
+                    predictions_init[initial_offset + state] = numeric_limits<double>::quiet_NaN();
+                }
+                if (num_oob_initial_trees > 0) {
+                    oob_predictions_init[initial_offset + state] /= num_oob_initial_trees;
+                } else if (num_oob_trees > 0) {
+                    oob_predictions_init[initial_offset + state] = numeric_limits<double>::quiet_NaN();
                 }
             }
         }
@@ -418,6 +453,7 @@ vector<vector<double>> MultistateForest::computePredictions(const Data& new_data
         const size_t prediction_offset = i * prediction_size;
         const size_t initial_offset = i * num_states;
         const size_t censoring_offset = i * num_unique_event_times;
+        size_t num_initial_trees = 0;   // trees whose leaf has an initial distribution (all trees without truncation)
 
         // aggregate predictions over all trees for observation i
         for (size_t j = 0; j < ntrees; ++j) {
@@ -428,10 +464,14 @@ vector<vector<double>> MultistateForest::computePredictions(const Data& new_data
                 predictions[prediction_offset + k] += tree_prediction[k];
             }
 
+            // a leaf without entries at time zero in itself or any ancestor (NaN) does not contribute an initial distribution
             if (compute_initial) {
                 const vector<double>& tree_initial = tree->getInitDist()[leaf_id];
-                for (size_t state = 0; state < num_states; ++state) {
-                    predictions_init[initial_offset + state] += tree_initial[state];
+                if (!std::isnan(tree_initial[0])) {
+                    ++num_initial_trees;
+                    for (size_t state = 0; state < num_states; ++state) {
+                        predictions_init[initial_offset + state] += tree_initial[state];
+                    }
                 }
             }
             if (compute_censoring) {
@@ -449,10 +489,14 @@ vector<vector<double>> MultistateForest::computePredictions(const Data& new_data
             predictions[prediction_offset + k] /= ntrees;
         }
 
-        // normalise and save predictions for initial distributions
+        // normalise and save predictions for initial distributions over the trees which have one (NaN if none has)
         if (compute_initial) {
             for (size_t state = 0; state < num_states; ++state) {
-                predictions_init[initial_offset + state] /= ntrees;
+                if (num_initial_trees > 0) {
+                    predictions_init[initial_offset + state] /= num_initial_trees;
+                } else {
+                    predictions_init[initial_offset + state] = numeric_limits<double>::quiet_NaN();
+                }
             }
         }
 
@@ -548,6 +592,7 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
             fill(average_initial.begin(), average_initial.end(), 0);
             fill(average_censoring.begin(), average_censoring.end(), 0);
             size_t contributing_trees = 0;
+            size_t contributing_initial_trees = 0;   // contributing trees whose leaf has an initial distribution
 
             for (size_t j = 0; j < ntrees; ++j) {
                 // training errors are OOB errors; errors on new data average every tree
@@ -564,8 +609,12 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
                 for (size_t k = 0; k < prediction_size; ++k) {
                     average_na[k] += tree_na[k];
                 }
-                for (size_t state = 0; state < num_states; ++state) {
-                    average_initial[state] += tree_initial[state];
+                // a leaf without entries at time zero in itself or any ancestor (NaN) does not contribute an initial distribution
+                if (!std::isnan(tree_initial[0])) {
+                    ++contributing_initial_trees;
+                    for (size_t state = 0; state < num_states; ++state) {
+                        average_initial[state] += tree_initial[state];
+                    }
                 }
                 for (size_t t = 0; t < num_censoring_times; ++t) {
                     average_censoring[t] += tree_censoring[t];
@@ -578,8 +627,13 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
             for (double& value : average_na) {
                 value /= contributing_trees;
             }
+            // without any initial distribution, the occupation probabilities are undefined (NaN) for this observation
             for (size_t state = 0; state < num_states; ++state) {
-                average_initial[state] /= contributing_trees;
+                if (contributing_initial_trees > 0) {
+                    average_initial[state] /= contributing_initial_trees;
+                } else {
+                    average_initial[state] = numeric_limits<double>::quiet_NaN();
+                }
             }
 
             const size_t censoring_offset = i * num_censoring_times;

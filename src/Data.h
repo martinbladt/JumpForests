@@ -80,6 +80,18 @@ struct Data {
   const vector<uint8_t>& getCensoringStates() const {
     return censoring_states;
   }
+  // the first recorded time of a trajectory is its (left-truncation) entry time, which is zero without truncation
+  double getEntryTime(size_t observation) const {
+    return times[observation * max_response_length];
+  }
+  // true if at least one trajectory enters after time zero
+  bool isLeftTruncated() const {
+    return left_truncated;
+  }
+  // number of trajectories entering at time zero (these alone identify the initial distribution)
+  size_t getNumberOfZeroEntries() const {
+    return num_zero_entries;
+  }
 
   // for extracting possible split values
   vector<double> getValues(const vector<size_t>& subset_indices, size_t feature) const;
@@ -128,6 +140,8 @@ private:
   vector<uint8_t> states;             // state info for each trajectory as flattened 2D-array (only for multi-state data)
   vector<size_t> last_observed_times; // the last observed time for each observation saved as indices corresponding to the flattened times and states vectors
   vector<uint8_t> censoring_states;   // the state of the censoring time (0: no censoring, only for multi-state data)
+  bool left_truncated = false;        // true if some trajectory has a positive entry time (only for multi-state data)
+  size_t num_zero_entries = 0;        // number of trajectories with entry time zero (only for multi-state data)
 
   // data attributes
   size_t num_obs;                               // number of observations

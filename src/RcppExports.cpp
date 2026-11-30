@@ -36,8 +36,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // JFCppTreeMultistate
-List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth, unsigned int nsplits, CharacterVector splitrule, bool honest, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, unsigned int seed, NumericVector state_weights, size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b);
-RcppExport SEXP _JumpForests_JFCppTreeMultistate(SEXP jump_dataSEXP, SEXP max_response_lengthSEXP, SEXP num_statesSEXP, SEXP df_featuresSEXP, SEXP mtrySEXP, SEXP min_node_sizeSEXP, SEXP max_depthSEXP, SEXP nsplitsSEXP, SEXP splitruleSEXP, SEXP honestSEXP, SEXP feature_indicesSEXP, SEXP categoricalSEXP, SEXP uniqueSEXP, SEXP seedSEXP, SEXP state_weightsSEXP, SEXP num_event_timesSEXP, SEXP fh_weights_aSEXP, SEXP fh_weights_bSEXP) {
+List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth, unsigned int nsplits, CharacterVector splitrule, bool honest, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, unsigned int seed, NumericVector state_weights, size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b, NumericVector initial_distribution);
+RcppExport SEXP _JumpForests_JFCppTreeMultistate(SEXP jump_dataSEXP, SEXP max_response_lengthSEXP, SEXP num_statesSEXP, SEXP df_featuresSEXP, SEXP mtrySEXP, SEXP min_node_sizeSEXP, SEXP max_depthSEXP, SEXP nsplitsSEXP, SEXP splitruleSEXP, SEXP honestSEXP, SEXP feature_indicesSEXP, SEXP categoricalSEXP, SEXP uniqueSEXP, SEXP seedSEXP, SEXP state_weightsSEXP, SEXP num_event_timesSEXP, SEXP fh_weights_aSEXP, SEXP fh_weights_bSEXP, SEXP initial_distributionSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -59,7 +59,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< size_t >::type num_event_times(num_event_timesSEXP);
     Rcpp::traits::input_parameter< NumericVector >::type fh_weights_a(fh_weights_aSEXP);
     Rcpp::traits::input_parameter< NumericVector >::type fh_weights_b(fh_weights_bSEXP);
-    rcpp_result_gen = Rcpp::wrap(JFCppTreeMultistate(jump_data, max_response_length, num_states, df_features, mtry, min_node_size, max_depth, nsplits, splitrule, honest, feature_indices, categorical, unique, seed, state_weights, num_event_times, fh_weights_a, fh_weights_b));
+    Rcpp::traits::input_parameter< NumericVector >::type initial_distribution(initial_distributionSEXP);
+    rcpp_result_gen = Rcpp::wrap(JFCppTreeMultistate(jump_data, max_response_length, num_states, df_features, mtry, min_node_size, max_depth, nsplits, splitrule, honest, feature_indices, categorical, unique, seed, state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -177,8 +178,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // JFCppForestMultistate
-List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth, unsigned int nsplits, CharacterVector splitrule, unsigned int ntrees, bool honest, bool swr, double sample_rate, bool double_bootstrap, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, unsigned int seed, unsigned int nworkers, bool save_predictions, NumericVector state_weights, size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b);
-RcppExport SEXP _JumpForests_JFCppForestMultistate(SEXP jump_dataSEXP, SEXP max_response_lengthSEXP, SEXP num_statesSEXP, SEXP df_featuresSEXP, SEXP mtrySEXP, SEXP min_node_sizeSEXP, SEXP max_depthSEXP, SEXP nsplitsSEXP, SEXP splitruleSEXP, SEXP ntreesSEXP, SEXP honestSEXP, SEXP swrSEXP, SEXP sample_rateSEXP, SEXP double_bootstrapSEXP, SEXP feature_indicesSEXP, SEXP categoricalSEXP, SEXP uniqueSEXP, SEXP seedSEXP, SEXP nworkersSEXP, SEXP save_predictionsSEXP, SEXP state_weightsSEXP, SEXP num_event_timesSEXP, SEXP fh_weights_aSEXP, SEXP fh_weights_bSEXP) {
+List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth, unsigned int nsplits, CharacterVector splitrule, unsigned int ntrees, bool honest, bool swr, double sample_rate, bool double_bootstrap, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, unsigned int seed, unsigned int nworkers, bool save_predictions, NumericVector state_weights, size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b, NumericVector initial_distribution);
+RcppExport SEXP _JumpForests_JFCppForestMultistate(SEXP jump_dataSEXP, SEXP max_response_lengthSEXP, SEXP num_statesSEXP, SEXP df_featuresSEXP, SEXP mtrySEXP, SEXP min_node_sizeSEXP, SEXP max_depthSEXP, SEXP nsplitsSEXP, SEXP splitruleSEXP, SEXP ntreesSEXP, SEXP honestSEXP, SEXP swrSEXP, SEXP sample_rateSEXP, SEXP double_bootstrapSEXP, SEXP feature_indicesSEXP, SEXP categoricalSEXP, SEXP uniqueSEXP, SEXP seedSEXP, SEXP nworkersSEXP, SEXP save_predictionsSEXP, SEXP state_weightsSEXP, SEXP num_event_timesSEXP, SEXP fh_weights_aSEXP, SEXP fh_weights_bSEXP, SEXP initial_distributionSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -206,7 +207,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< size_t >::type num_event_times(num_event_timesSEXP);
     Rcpp::traits::input_parameter< NumericVector >::type fh_weights_a(fh_weights_aSEXP);
     Rcpp::traits::input_parameter< NumericVector >::type fh_weights_b(fh_weights_bSEXP);
-    rcpp_result_gen = Rcpp::wrap(JFCppForestMultistate(jump_data, max_response_length, num_states, df_features, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, feature_indices, categorical, unique, seed, nworkers, save_predictions, state_weights, num_event_times, fh_weights_a, fh_weights_b));
+    Rcpp::traits::input_parameter< NumericVector >::type initial_distribution(initial_distributionSEXP);
+    rcpp_result_gen = Rcpp::wrap(JFCppForestMultistate(jump_data, max_response_length, num_states, df_features, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, feature_indices, categorical, unique, seed, nworkers, save_predictions, state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -424,6 +426,29 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// getMultistateInitialSources
+IntegerVector getMultistateInitialSources(SEXP tree_sexp);
+RcppExport SEXP _JumpForests_getMultistateInitialSources(SEXP tree_sexpSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type tree_sexp(tree_sexpSEXP);
+    rcpp_result_gen = Rcpp::wrap(getMultistateInitialSources(tree_sexp));
+    return rcpp_result_gen;
+END_RCPP
+}
+// testHonestTreePartition
+IntegerVector testHonestTreePartition(size_t num_obs, unsigned int seed);
+RcppExport SEXP _JumpForests_testHonestTreePartition(SEXP num_obsSEXP, SEXP seedSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< size_t >::type num_obs(num_obsSEXP);
+    Rcpp::traits::input_parameter< unsigned int >::type seed(seedSEXP);
+    rcpp_result_gen = Rcpp::wrap(testHonestTreePartition(num_obs, seed));
+    return rcpp_result_gen;
+END_RCPP
+}
 // test_omp
 void test_omp();
 RcppExport SEXP _JumpForests_test_omp() {
@@ -465,14 +490,14 @@ END_RCPP
 
 static const R_CallMethodDef CallEntries[] = {
     {"_JumpForests_JFCppTree", (DL_FUNC) &_JumpForests_JFCppTree, 15},
-    {"_JumpForests_JFCppTreeMultistate", (DL_FUNC) &_JumpForests_JFCppTreeMultistate, 18},
+    {"_JumpForests_JFCppTreeMultistate", (DL_FUNC) &_JumpForests_JFCppTreeMultistate, 19},
     {"_JumpForests_JFCppTreePredict", (DL_FUNC) &_JumpForests_JFCppTreePredict, 5},
     {"_JumpForests_JFCppTreePredictCensoring", (DL_FUNC) &_JumpForests_JFCppTreePredictCensoring, 5},
     {"_JumpForests_JFCppTreePredictMultistate", (DL_FUNC) &_JumpForests_JFCppTreePredictMultistate, 7},
     {"_JumpForests_JFCppTreeError", (DL_FUNC) &_JumpForests_JFCppTreeError, 6},
     {"_JumpForests_JFCppTreeErrorMultistate", (DL_FUNC) &_JumpForests_JFCppTreeErrorMultistate, 9},
     {"_JumpForests_JFCppForest", (DL_FUNC) &_JumpForests_JFCppForest, 21},
-    {"_JumpForests_JFCppForestMultistate", (DL_FUNC) &_JumpForests_JFCppForestMultistate, 24},
+    {"_JumpForests_JFCppForestMultistate", (DL_FUNC) &_JumpForests_JFCppForestMultistate, 25},
     {"_JumpForests_JFCppForestPredictTraining", (DL_FUNC) &_JumpForests_JFCppForestPredictTraining, 3},
     {"_JumpForests_JFCppForestPredict", (DL_FUNC) &_JumpForests_JFCppForestPredict, 5},
     {"_JumpForests_JFCppForestPredictCensoring", (DL_FUNC) &_JumpForests_JFCppForestPredictCensoring, 5},
@@ -488,6 +513,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_JumpForests_testData", (DL_FUNC) &_JumpForests_testData, 5},
     {"_JumpForests_testDataMultistate", (DL_FUNC) &_JumpForests_testDataMultistate, 7},
     {"_JumpForests_testUniqueEventTimesThinning", (DL_FUNC) &_JumpForests_testUniqueEventTimesThinning, 2},
+    {"_JumpForests_getMultistateInitialSources", (DL_FUNC) &_JumpForests_getMultistateInitialSources, 1},
+    {"_JumpForests_testHonestTreePartition", (DL_FUNC) &_JumpForests_testHonestTreePartition, 2},
     {"_JumpForests_test_omp", (DL_FUNC) &_JumpForests_test_omp, 0},
     {"_JumpForests_getNodeSize", (DL_FUNC) &_JumpForests_getNodeSize, 2},
     {"_JumpForests_JFCppForestLeafVarianceMultistate", (DL_FUNC) &_JumpForests_JFCppForestLeafVarianceMultistate, 7},

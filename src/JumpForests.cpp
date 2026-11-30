@@ -116,6 +116,91 @@ void saveFlemingHarringtonMetadata(List& result, const FlemingHarringtonWeights&
   result["fh.weights.b"] = wrap(*weights.b);
 }
 
+/*
+  validates a user-supplied (known) initial distribution, which replaces the leaf estimator in every leaf. An empty
+  vector means that no distribution is supplied and the initial distribution is estimated from the data
+*/
+shared_ptr<const vector<double>> suppliedInitialDistribution(const NumericVector& values, size_t num_states) {
+  if (values.size() == 0) {
+    return nullptr;
+  }
+  if (static_cast<size_t>(values.size()) != num_states) {
+    throw runtime_error(
+      "initial_distribution must have length " + to_string(num_states) +
+      " (one probability per state); got " + to_string(values.size()));
+  }
+  vector<double> result = as<vector<double>>(values);
+  double total = 0;
+  for (double probability : result) {
+    if (!R_finite(probability) || probability < 0 || probability > 1) {
+      throw runtime_error("initial_distribution must contain finite probabilities between zero and one");
+    }
+    total += probability;
+  }
+  if (abs(total - 1.0) > sqrt(numeric_limits<double>::epsilon())) {
+    throw runtime_error("The probabilities in initial_distribution must sum to one");
+  }
+  return make_shared<const vector<double>>(std::move(result));
+}
+
+// counts the leaves by the source of their initial distribution (see InitialDistributionSource)
+void countInitialSources(const vector<uint8_t>& sources, vector<size_t>& counts) {
+  for (uint8_t source : sources) {
+    if (source != static_cast<uint8_t>(InitialDistributionSource::InternalNode) && source < counts.size()) {
+      ++counts[source];
+    }
+  }
+}
+
+IntegerVector initialSourceSummary(const vector<size_t>& counts) {
+  IntegerVector summary = IntegerVector::create(
+    Named("estimated") = static_cast<int>(counts[static_cast<size_t>(InitialDistributionSource::Estimated)]),
+    Named("ancestor") = static_cast<int>(counts[static_cast<size_t>(InitialDistributionSource::Ancestor)]),
+    Named("supplied") = static_cast<int>(counts[static_cast<size_t>(InitialDistributionSource::Supplied)]),
+    Named("unavailable") = static_cast<int>(counts[static_cast<size_t>(InitialDistributionSource::Unavailable)])
+  );
+  return summary;
+}
+
+/*
+  saves how the trajectories enter and where the initial distributions come from. The initial distribution can be
+  estimated if and only if some trajectory enters at time zero, unless a known distribution is supplied
+*/
+void saveEntryMetadata(List& result, const Data& data, const shared_ptr<const vector<double>>& supplied_initial_distribution,
+                       const vector<size_t>& initial_source_counts) {
+  result["left.truncation"] = data.isLeftTruncated();
+  result["num.zero.entries"] = static_cast<double>(data.getNumberOfZeroEntries());
+  result["init.available"] = supplied_initial_distribution != nullptr || data.getNumberOfZeroEntries() > 0;
+  if (supplied_initial_distribution != nullptr) {
+    result["initial.distribution"] = wrap(*supplied_initial_distribution);
+  } else {
+    result["initial.distribution"] = R_NilValue;
+  }
+  result["init.leaf.sources"] = initialSourceSummary(initial_source_counts);
+}
+
+/*
+  The inverse probability of censoring weights used by the multi-state errors (and VIMP) assume that every trajectory
+  is under observation from time zero. How to weight left-truncated trajectories has not been settled yet, so these
+  computations are refused for left-truncated data rather than returning silently biased values
+*/
+void ensureNoLeftTruncationForErrors(const Data& data, const string& what) {
+  if (data.isLeftTruncated()) {
+    throw runtime_error(what + " are not yet available for left-truncated data (trajectories entering after time zero)");
+  }
+}
+
+// the occupation probabilities used by the errors need an initial distribution for every observation
+void ensureFiniteOccupationProbabilities(const vector<double>& occupation_probabilities) {
+  for (double probability : occupation_probabilities) {
+    if (std::isnan(probability)) {
+      throw runtime_error("Prediction errors need an initial distribution for every observation, but some predictions have "
+                          "none (no trajectory entering at time zero in the corresponding leaves or their ancestors). "
+                          "Supply initial_distribution when fitting");
+    }
+  }
+}
+
 double regressionSplitRuleParameter(RegressionSplitRule splitrule,
                                     const NumericVector& splitrule_par) {
   if (!regressionSplitRuleUsesParameter(splitrule)) {
@@ -378,8 +463,9 @@ List JFCppTree(unsigned int tree_type, DataFrame df, unsigned int mtry, unsigned
 
 // [[Rcpp::export]]
 List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth,
-                 unsigned int nsplits, CharacterVector splitrule, bool honest, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, 
-                 unsigned int seed, NumericVector state_weights, size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b) {
+                 unsigned int nsplits, CharacterVector splitrule, bool honest, NumericVector feature_indices, LogicalVector categorical, NumericVector unique,
+                 unsigned int seed, NumericVector state_weights, size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b,
+                 NumericVector initial_distribution) {
 
   // convert the input to C++ vectors
   vector<size_t> feature_indices_cpp = as<vector<size_t>>(feature_indices);
@@ -410,13 +496,14 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
   );
 
   // determine the (sorted) unique event times
-  vector<double> unique_event_times = uniqueEventTimesMultistate(data->getTimes(), data->getStates());
+  vector<double> unique_event_times = uniqueEventTimesMultistate(data->getTimes(), data->getStates(), data->getMaxResponseLength());
 
   // if the user has specified a number of event times, thin the vector of unique event times
   if (num_event_times > 0) {
     unique_event_times = thinUniqueEventTimes(unique_event_times, num_event_times);
   }
   vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(unique_event_times, data->getTimes(), data->getStates(), data->getMaxResponseLength());
+  shared_ptr<const vector<double>> supplied_initial = suppliedInitialDistribution(initial_distribution, data->getNumberOfStates());
   vector<double> censoring_times = uniqueCensoringTimesMultistate(unique_event_times, data->getTimes(), data->getLastObservedTimes());
 
   // create and grow the multi-state tree
@@ -434,26 +521,36 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
     splitrule_cpp, fh_weights_a, fh_weights_b, num_states);
   saveFlemingHarringtonMetadata(result, fh_weights);
 
-  MultistateTree* tree;
+  /*
+    keep the tree owned by a smart pointer until it is handed to R, so a growing error (e.g. an invalid splitting rule
+    configuration detected while preparing the data) does not leak it
+  */
+  unique_ptr<MultistateTree> tree;
   if (!honest) {
-    tree = new MultistateTree(
+    tree = make_unique<MultistateTree>(
       unique_event_times_ptr, response_event_time_ids_ptr, subset_indices_cpp, num_states,
-      true, {}, censoring_times_ptr, nullptr, nullptr, fh_weights.a, fh_weights.b);
+      true, vector<size_t>(), censoring_times_ptr, nullptr, nullptr, fh_weights.a, fh_weights.b, supplied_initial);
   } else {
     mt19937 rng(seed + 1);
     pair<vector<size_t>, vector<size_t>> partition = partitionHonesty(subset_indices_cpp, rng);
-    tree = new MultistateTree(
+    tree = make_unique<MultistateTree>(
       unique_event_times_ptr, response_event_time_ids_ptr, partition.first, num_states,
-      true, partition.second, censoring_times_ptr, nullptr, nullptr, fh_weights.a, fh_weights.b);
+      true, partition.second, censoring_times_ptr, nullptr, nullptr, fh_weights.a, fh_weights.b, supplied_initial);
     tree->setRNG(rng);
   }
 
   tree->initialise(data, mtry, min_node_size, max_depth, nsplits, splitrule_cpp, honest, seed);
   tree->grow();
 
+  // summarise where the leaf initial distributions come from
+  vector<size_t> initial_source_counts(5, 0);
+  countInitialSources(tree->getInitSources(), initial_source_counts);
+  saveEntryMetadata(result, *data, supplied_initial, initial_source_counts);
+
   // specific to multi-states
   NumericVector unique_event_times_R(unique_event_times.begin(), unique_event_times.end());
-  XPtr<MultistateTree> multistate_tree(tree, true);   // cast the multi-state tree as an R pointer
+  MultistateTree* tree_raw = tree.get();
+  XPtr<MultistateTree> multistate_tree(tree.release(), true);   // cast the multi-state tree as an R pointer
   result["tree.type"] = "Multi-state";
   result["unique.event.times"] = unique_event_times_R;
   result["Tree"] = multistate_tree;               // add the tree (as a pointer, only to be used for prediction in C++)
@@ -461,21 +558,30 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
 
   MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
 
-  // compute and save error estimate (need to come up with something for multi-states)
-  vector<double> censoring_indicators(data->getNumberOfObs(), 0);
-  const vector<uint8_t> censoring_states = data->getCensoringStates();
-  for (size_t i = 0; i < data->getNumberOfObs(); ++i) {
-    if (censoring_states[i] == 0) {
-      censoring_indicators[i] = 1;    // censoring_state is 0 if and only if censoring has not occured
+  // compute and save error estimate (not yet available for left-truncated data, see ensureNoLeftTruncationForErrors)
+  if (!data->isLeftTruncated()) {
+    vector<double> censoring_indicators(data->getNumberOfObs(), 0);
+    const vector<uint8_t> censoring_states = data->getCensoringStates();
+    for (size_t i = 0; i < data->getNumberOfObs(); ++i) {
+      if (censoring_states[i] == 0) {
+        censoring_indicators[i] = 1;    // censoring_state is 0 if and only if censoring has not occured
+      }
     }
+    JFCppTreeErrorMultistate(result, data->getTimes(), data->getLastObservedTimes(), censoring_indicators,
+                             unique_event_times, response_event_time_ids, score_weights.brier, score_weights.kl, score_weights.spherical);
+  } else {
+    result["ibs"] = NA_REAL;
+    result["ibs.normalised"] = NA_REAL;
+    result["ikl"] = NA_REAL;
+    result["ikl.normalised"] = NA_REAL;
+    result["is"] = NA_REAL;
+    result["is.normalised"] = NA_REAL;
   }
-  JFCppTreeErrorMultistate(result, data->getTimes(), data->getLastObservedTimes(), censoring_indicators,
-                           unique_event_times, response_event_time_ids, score_weights.brier, score_weights.kl, score_weights.spherical);
 
   // save information about the tree itself
-  result["num.nodes"] = tree->getNumberOfNodes();
-  result["num.terminal.nodes"] = tree->getNumberOfTerminalNodes();
-  result["tree.depth"] = tree->getTreeDepth();
+  result["num.nodes"] = tree_raw->getNumberOfNodes();
+  result["num.terminal.nodes"] = tree_raw->getNumberOfTerminalNodes();
+  result["tree.depth"] = tree_raw->getTreeDepth();
   return result;
 }
 
@@ -1027,6 +1133,7 @@ List JFCppTreeErrorMultistate(const List& JFTree, uint8_t max_response_length, u
 
   // convert the new data to a suitable C++ Data object
   Data new_data = Data(jump_data, max_response_length, num_states, df_features, feature_indices_cpp, categorical_cpp, unique_cpp);
+  ensureNoLeftTruncationForErrors(new_data, "Prediction errors");
 
   // Score on the fitted tree's event-time grid, including any thinning used at fit time.
   const vector<double>& unique_event_times = tree->getEventTimes();
@@ -1037,6 +1144,7 @@ List JFCppTreeErrorMultistate(const List& JFTree, uint8_t max_response_length, u
 
   // compute only the occupation probabilities and censoring predictions needed by the two scores
   vector<vector<double>> error_predictions = tree->computeErrorPredictions(new_data);
+  ensureFiniteOccupationProbabilities(error_predictions[0]);
   vector<double> censoring_indicators(new_data.getNumberOfObs(), 0);
   const vector<uint8_t> censoring_states = new_data.getCensoringStates();
   for (size_t i = 0; i < new_data.getNumberOfObs(); ++i) {
@@ -1239,9 +1347,9 @@ List JFCppForest(unsigned int tree_type, DataFrame df, unsigned int mtry, unsign
 
 // [[Rcpp::export]]
 List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth,
-  unsigned int nsplits, CharacterVector splitrule, unsigned int ntrees, bool honest, bool swr, double sample_rate, bool double_bootstrap, NumericVector feature_indices, 
+  unsigned int nsplits, CharacterVector splitrule, unsigned int ntrees, bool honest, bool swr, double sample_rate, bool double_bootstrap, NumericVector feature_indices,
   LogicalVector categorical, NumericVector unique, unsigned int seed, unsigned int nworkers, bool save_predictions, NumericVector state_weights,
-  size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b) {
+  size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b, NumericVector initial_distribution) {
   
   // convert the input to C++ vectors
   vector<size_t> feature_indices_cpp = as<vector<size_t>>(feature_indices);
@@ -1271,15 +1379,16 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
   );
 
   // determine the (sorted) unique event times and the corresponding response IDs
-  vector<double> unique_event_times = uniqueEventTimesMultistate(data->getTimes(), data->getStates());
+  vector<double> unique_event_times = uniqueEventTimesMultistate(data->getTimes(), data->getStates(), data->getMaxResponseLength());
 
   // if the user has specified a number of event times, thin the vector of unique event times
   if (num_event_times > 0) {
     unique_event_times = thinUniqueEventTimes(unique_event_times, num_event_times);
   }
-  
+
   vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(
     unique_event_times, data->getTimes(), data->getStates(), data->getMaxResponseLength());
+  shared_ptr<const vector<double>> supplied_initial = suppliedInitialDistribution(initial_distribution, data->getNumberOfStates());
 
   // check validity of splitrule argument
   vector<string> valid_splitrules = {"logrank", "gehan", "taroneware", "conserve", "approxlogrank", "petoprentice", "flemingharrington"};
@@ -1291,12 +1400,20 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
     splitrule_cpp, fh_weights_a, fh_weights_b, num_states);
   saveFlemingHarringtonMetadata(result, fh_weights);
 
-  // create and grow the multi-state forest
-  MultistateForest* forest = new MultistateForest(
+  // create and grow the multi-state forest (owned by a smart pointer until it is handed to R)
+  unique_ptr<MultistateForest> forest_owner = make_unique<MultistateForest>(
     unique_event_times, response_event_time_ids, data->getNumberOfStates(),
-    save_predictions, fh_weights.a, fh_weights.b);
-  forest->initialise(data, mtry, min_node_size, max_depth, nsplits, splitrule_cpp, ntrees, honest, swr, sample_rate, double_bootstrap, seed, nworkers);
-  forest->grow();
+    save_predictions, fh_weights.a, fh_weights.b, supplied_initial);
+  forest_owner->initialise(data, mtry, min_node_size, max_depth, nsplits, splitrule_cpp, ntrees, honest, swr, sample_rate, double_bootstrap, seed, nworkers);
+  forest_owner->grow();
+  MultistateForest* forest = forest_owner.get();
+
+  // summarise where the leaf initial distributions come from, across all trees
+  vector<size_t> initial_source_counts(5, 0);
+  for (const unique_ptr<Tree>& tree : forest->getTrees()) {
+    countInitialSources(static_cast<const MultistateTree*>(tree.get())->getInitSources(), initial_source_counts);
+  }
+  saveEntryMetadata(result, *data, supplied_initial, initial_source_counts);
 
   // specific to multi-states
   NumericVector unique_event_times_R(unique_event_times.begin(), unique_event_times.end());
@@ -1304,23 +1421,33 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
   result["num.states"] = num_states;
   result["num.trees"] = ntrees;
   result["unique.event.times"] = unique_event_times_R;
-  XPtr<MultistateForest> multistate_forest(forest, true);
+  XPtr<MultistateForest> multistate_forest(forest_owner.release(), true);
   result["Forest"] = multistate_forest;           // add the forest as a pointer, only to be used for prediction
 
   if (save_predictions) {
     Rcout << "Computing forest predictions" << endl;
     JFCppForestPredict(result);
 
-    vector<double> censoring_indicators(data->getNumberOfObs(), 0);
-    const vector<uint8_t>& censoring_states = data->getCensoringStates();
-    for (size_t i = 0; i < data->getNumberOfObs(); ++i) {
-      if (censoring_states[i] == 0) {
-        censoring_indicators[i] = 1;
+    // OOB errors are not yet available for left-truncated data (see ensureNoLeftTruncationForErrors)
+    if (!data->isLeftTruncated()) {
+      vector<double> censoring_indicators(data->getNumberOfObs(), 0);
+      const vector<uint8_t>& censoring_states = data->getCensoringStates();
+      for (size_t i = 0; i < data->getNumberOfObs(); ++i) {
+        if (censoring_states[i] == 0) {
+          censoring_indicators[i] = 1;
+        }
       }
+      MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
+      JFCppForestErrorMultistate(result, data->getTimes(), data->getLastObservedTimes(), censoring_indicators, unique_event_times,
+                                 response_event_time_ids, score_weights.brier, score_weights.kl, score_weights.spherical);
+    } else {
+      result["ibs"] = NA_REAL;
+      result["ibs.normalised"] = NA_REAL;
+      result["ikl"] = NA_REAL;
+      result["ikl.normalised"] = NA_REAL;
+      result["is"] = NA_REAL;
+      result["is.normalised"] = NA_REAL;
     }
-    MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
-    JFCppForestErrorMultistate(result, data->getTimes(), data->getLastObservedTimes(), censoring_indicators, unique_event_times,
-                               response_event_time_ids, score_weights.brier, score_weights.kl, score_weights.spherical);
   } else {
     result["predictions"] = R_NilValue;
     result["oob.predictions"] = R_NilValue;
@@ -1888,6 +2015,7 @@ void JFCppForestErrorMultistate(List& JFForest, const vector<double>& times, con
 // [[Rcpp::export]]
 List JFCppForestErrorMultistateExternal(List& JFForest, NumericVector state_weights) {
   MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+  ensureNoLeftTruncationForErrors(*forest->getData(), "OOB prediction errors");
   if (!forest->predictionsSaved()) {
     forest->computePredictionsCensoring();
   }
@@ -2042,6 +2170,7 @@ List JFCppForestErrorMultistate(const List& JFForest, uint8_t max_response_lengt
   vector<size_t> unique_cpp = as<vector<size_t>>(unique);
   Data new_data(jump_data, max_response_length, num_states, df_features, feature_indices_cpp,
                 categorical_cpp, unique_cpp);
+  ensureNoLeftTruncationForErrors(new_data, "Prediction errors");
 
   const vector<double>& unique_event_times = forest->getEventTimes();
   vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(
@@ -2053,6 +2182,7 @@ List JFCppForestErrorMultistate(const List& JFForest, uint8_t max_response_lengt
     otherwise materialise N*T*S*S Nelson--Aalen matrices and then immediately discard them after the product integral.
   */
   vector<vector<double>> error_predictions = forest->computeErrorPredictions(new_data);
+  ensureFiniteOccupationProbabilities(error_predictions[0]);
   vector<double> censoring_indicators(new_data.getNumberOfObs(), 0);
   const vector<uint8_t>& censoring_states = new_data.getCensoringStates();
   for (size_t i = 0; i < new_data.getNumberOfObs(); ++i) {
@@ -2159,6 +2289,7 @@ double JFCppForestVIMPFeature(const List& JFForest, CharacterVector feature_name
   }
   if (type == "Multi-state") {
     MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+    ensureNoLeftTruncationForErrors(*forest->getData(), "Variable importance measures");
     size_t feature = forest->getData()->getFeatureID(feature_name_cpp);
     if (loss_cpp == "default") {
       loss_cpp = "brier";
@@ -2344,7 +2475,7 @@ void testDataMultistate(const List& jump_data, uint8_t max_response_length, uint
   for (auto jump : data.getValidJumps()) {
     Rcout << "(" << static_cast<size_t>(jump.first) << ", " << static_cast<size_t>(jump.second) << ")";
   }
-  vector<double> unique_event_times = uniqueEventTimesMultistate(data.getTimes(), data.getStates());
+  vector<double> unique_event_times = uniqueEventTimesMultistate(data.getTimes(), data.getStates(), data.getMaxResponseLength());
   Rcout << endl << "The unique event times are: (total number : " << unique_event_times.size() << "):" << endl;;
   printVector(unique_event_times);
   Rcout << "The response event time ids are: ";
@@ -2370,6 +2501,34 @@ List testUniqueEventTimesThinning(const NumericVector& unique_event_times, size_
     Named("thinned_event_times") = thinned_unique_event_times
   );
   return result;
+}
+
+/*
+  returns the source of the initial distribution of every node in a fitted multi-state tree (one-based node order as in
+  getTreeTable): 0 internal node, 1 estimated from the leaf's entries at time zero, 2 nearest ancestor, 3 supplied,
+  4 unavailable. Used for diagnostics and tests
+*/
+// [[Rcpp::export]]
+IntegerVector getMultistateInitialSources(SEXP tree_sexp) {
+  MultistateTree* tree = ((XPtr<MultistateTree>) tree_sexp).get();
+  const vector<uint8_t>& sources = tree->getInitSources();
+  return IntegerVector(sources.begin(), sources.end());
+}
+
+// one-based estimation (holdout) indices of an honest standalone multi-state tree, mirroring JFCppTreeMultistate (tests only)
+// [[Rcpp::export]]
+IntegerVector testHonestTreePartition(size_t num_obs, unsigned int seed) {
+  vector<size_t> indices(num_obs);
+  for (size_t i = 0; i < num_obs; ++i) {
+    indices[i] = i;
+  }
+  mt19937 rng(seed + 1);
+  pair<vector<size_t>, vector<size_t>> partition = partitionHonesty(indices, rng);
+  IntegerVector holdout(partition.second.size());
+  for (size_t i = 0; i < partition.second.size(); ++i) {
+    holdout[i] = static_cast<int>(partition.second[i] + 1);
+  }
+  return holdout;
 }
 
 // for testing OpenMP

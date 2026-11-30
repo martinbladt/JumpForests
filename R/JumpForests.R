@@ -15,7 +15,11 @@
 #'   classification and survival. For multi-state models, a list of lists (one for each
 #'   observation), each containing two vectors, `"times"` (observed jump times) and
 #'   `"states"` (the state occupied at the corresponding time). The states must be encoded
-#'   as integers. Repetition of the final state indicates censoring.
+#'   as integers `1, ..., K`. Repetition of the final state indicates censoring. The first
+#'   time is the entry time: zero for an observation followed from time zero and the
+#'   left-truncation time `L > 0` otherwise, with the state occupied at `L` as the first
+#'   state. Times must be non-decreasing, and the first jump or censoring time must be
+#'   strictly after the entry time. See the section on left truncation below.
 #' @param feature_data Feature data as a data.frame. Only required for multi-state models.
 #' @param splitrule Splitting rule. `NULL` uses the model-specific defaults
 #'   below. For regression, choose `"mse"` (default),
@@ -71,6 +75,41 @@
 #'   estimated occupation probability of state `s` in the parent node.
 #' @param fh_weights_b Optional finite non-negative Fleming--Harrington
 #'   b-exponents, with the same ordering and default as `fh_weights_a`.
+#' @param initial_distribution Optional known initial distribution for
+#'   multi-state models: a vector of probabilities, one per state in the order
+#'   `1, ..., num_states`, summing to one. It is used in every leaf instead of
+#'   the estimated initial distribution (for example `c(1, 0, 0)` when every
+#'   individual starts in state 1 for a three-state model), also without left 
+#'   truncation. `NULL` (the default) estimates the initial distribution from
+#'   the observations entering at time zero.
+#'
+#' @section Left truncation:
+#'   Multi-state observations may enter after time zero (delayed entry). An
+#'   observation with entry time `L` and censoring time `R` is at risk on
+#'   `(L, R]`, which is how the Nelson--Aalen estimators, the splitting rules
+#'   and the leaf Kaplan--Meier estimators of the censoring distribution handle
+#'   left truncation; censoring and truncation must be independent of the jump
+#'   process given the features.
+#'
+#'   The initial distribution in a leaf is estimated from the leaf's observations
+#'   entering at time zero, as the share of them starting in each state. A leaf
+#'   without such observations uses the estimate of its nearest ancestor which has
+#'   some; for honest trees, only the estimation observations are used. If no
+#'   training observation enters at time zero, the initial distribution cannot be
+#'   estimated: `init.available` is then `FALSE` and initial distributions and
+#'   occupation probabilities are unavailable unless `initial_distribution` is
+#'   supplied. The fitted object reports `left.truncation`, `num.zero.entries`,
+#'   `init.available`, `initial.distribution` and `init.leaf.sources`, the number
+#'   of leaves whose initial distribution is estimated, inherited from an ancestor,
+#'   supplied or unavailable (summed over trees for forests). Forest predictions
+#'   average the initial distributions of the trees whose leaves have one.
+#'
+#'   Prediction errors and variable importance are not yet available for
+#'   left-truncated data, since their inverse probability of censoring weights do
+#'   not account for delayed entry; training errors are therefore not computed.
+#'   The weighted splitting rules `"petoprentice"` and `"flemingharrington"`
+#'   need some observation entering at time zero or a supplied
+#'   `initial_distribution`.
 #'
 #' @return A fitted tree object as a list with class `jf_tree`. Use `print()`
 #'   for a summary and `predict()` for predictions. Multi-state prediction
@@ -85,12 +124,16 @@
 #'
 # the main function for fitting trees (feature_data is only relevant for multi-state trees in which case data is a list and not a data.frame)
 jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = NULL, min_node_size = NULL, max_depth = NULL, nsplits = 10,
-                   honest = FALSE, seed = NULL, num_event_times = 0, state_weights = NULL, fh_weights_a = NULL, fh_weights_b = NULL, splitrule_par = NULL) {
+                   honest = FALSE, seed = NULL, num_event_times = 0, state_weights = NULL, fh_weights_a = NULL, fh_weights_b = NULL, splitrule_par = NULL,
+                   initial_distribution = NULL) {
   lhs <- as.character(formula[[2]])
   splitrule_par <- normalize_splitrule_par(splitrule_par)
   max_depth <- normalize_max_depth(max_depth)
   if (lhs[1] != "MM" && (!is.null(fh_weights_a) || !is.null(fh_weights_b))) {
     stop("fh_weights_a and fh_weights_b are only valid for multi-state models")
+  }
+  if (lhs[1] != "MM" && !is.null(initial_distribution)) {
+    stop("initial_distribution is only valid for multi-state models")
   }
   if (lhs[1] %in% c("MM", "Surv") && length(splitrule_par) > 0) {
     stop("splitrule_par is only valid for regression models")
@@ -238,9 +281,13 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
       processed_data <- preprocess_data(feature_data)
     }
 
-    # determine number of states and max_response_length
-    max_response_length <- max(sapply(data, function(e) length(e$states)))
-    num_states <- length(unique(unlist(lapply(data, '[[', "states"))))
+    # validate the jump data and determine the number of states, max_response_length and the entry times
+    jump <- validate_jump_data(data, nrow(feature_data), "jftree")
+    data <- jump$data
+    max_response_length <- jump$max_response_length
+    num_states <- jump$num_states
+    initial_distribution <- validate_supplied_initial_distribution(initial_distribution, num_states, "jftree")
+    check_weighted_splitrule_initial(splitrule, jump, initial_distribution, "jftree")
     if (is.null(state_weights)) {
       state_weights <- numeric(0)
     }
@@ -251,7 +298,8 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
     result <- JFCppTreeMultistate(data, max_response_length, num_states, processed_data$data,
                           mtry, min_node_size, max_depth, nsplits, splitrule, honest, feature_indices,
                           processed_data$categorical, processed_data$unique_values, seed,
-                          state_weights, num_event_times, fh_weights_a, fh_weights_b)
+                          state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution)
+    inform_left_truncation(jump, initial_distribution)
     result$categorical.levels <- processed_data$categorical_levels
     result$num.states <- num_states
     result$predictions <- as_jf_multistate_predictions(
@@ -279,6 +327,10 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
 #'   applies when `new_data` is supplied; for multi-state trees it also applies
 #'   to training predictions.
 #' @param compute_initial Should predicted initial distributions also be returned?
+#'   With left truncation, a leaf without observations entering at time zero
+#'   uses its nearest ancestor's estimate; an initial distribution that cannot be
+#'   estimated at all is `NA`. Requesting initial distributions from a model with
+#'   `init.available = FALSE` is an error.
 #'   Defaults to `FALSE`; only valid for multi-state trees.
 #'
 #' @return Regression: A numeric vector with one predicted response per training
@@ -318,6 +370,7 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
 # the main function for predicting with trees
 jftree.predict <- function(tree_list, new_data = NULL, compute_censoring = FALSE, compute_initial = FALSE) {
   if (tree_list$tree.type == "Multi-state") {
+    stop_if_initial_unavailable(tree_list, compute_initial, "jftree.predict")
     num_states <- tree_list$num.states
     if (is.null(num_states)) {
       num_states <- length(tree_list$init[[1]])
@@ -409,6 +462,13 @@ jftree.predict <- function(tree_list, new_data = NULL, compute_censoring = FALSE
 #'   Survival and multi-state probability scores account for censoring using
 #'   inverse censoring probability weights estimated by the fitted tree.
 #'
+#'   Multi-state errors are not yet available for left-truncated data, whether
+#'   the model was fitted to such data or `jump_data` contains observations
+#'   entering after time zero: their censoring weights do not yet account for
+#'   delayed entry. A model fitted to left-truncated data can still be evaluated
+#'   on new observations followed from time zero, provided that every prediction
+#'   has an initial distribution.
+#'
 #' @return A named list of error metrics. Smaller losses are better; larger
 #'   `R2` is better.
 #'
@@ -458,6 +518,7 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
                   "IKL.error" = tree_list$ikl, "normalised.IKL.error" = tree_list$ikl.normalised))
     }
     if (tree_list$tree.type == "Multi-state") {
+      stop_if_left_truncated(tree_list, "jftree.error", "Training errors")
       return(list("IBS.error" = tree_list$ibs, "normalised.IBS.error" = tree_list$ibs.normalised,
                   "IKL.error" = tree_list$ikl, "normalised.IKL.error" = tree_list$ikl.normalised,
                   "IS.error" = tree_list$is, "normalised.IS.error" = tree_list$is.normalised))
@@ -481,9 +542,19 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
     feature_indices <- which(names(new_data) %in% covariates) - 1
     processed_data <- preprocess_data(new_data, tree_list$categorical.levels)
 
-    # determine response dimensions
-    max_response_length <- max(sapply(jump_data, function(e) length(e$states)))
-    num_states <- length(tree_list$init[[1]])
+    # validate the evaluation paths and determine the response dimensions
+    num_states <- tree_list$num.states
+    if (is.null(num_states)) {
+      num_states <- length(tree_list$init[[1]])
+    }
+    jump <- validate_jump_data(jump_data, nrow(new_data), "jftree.error", max_states = num_states)
+    if (jump$left_truncated) {
+      stop("jftree.error(): prediction errors are not yet available for left-truncated evaluation data ",
+           "(trajectories entering after time zero), because the censoring weights do not yet account for ",
+           "delayed entry.", call. = FALSE)
+    }
+    jump_data <- jump$data
+    max_response_length <- jump$max_response_length
     if (is.null(state_weights)) {
       state_weights <- numeric(0)
     }
@@ -531,7 +602,11 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   classification and survival. For multi-state models, a list of lists (one for each
 #'   observation), each containing two vectors, `"times"` (observed jump times) and
 #'   `"states"` (the state occupied at the corresponding time). The states must be encoded
-#'   as integers. Repetition of the final state indicates censoring.
+#'   as integers `1, ..., K`. Repetition of the final state indicates censoring. The first
+#'   time is the entry time: zero for an observation followed from time zero and the
+#'   left-truncation time `L > 0` otherwise, with the state occupied at `L` as the first
+#'   state. Times must be non-decreasing, and the first jump or censoring time must be
+#'   strictly after the entry time. See the section on left truncation below.
 #' @param feature_data Feature data as a data.frame. Only required for multi-state models.
 #' @param splitrule Splitting rule. `NULL` uses the model-specific defaults
 #'   below. For regression, choose `"mse"` (default),
@@ -608,6 +683,41 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   estimated occupation probability of state `s` in the parent node.
 #' @param fh_weights_b Optional finite non-negative Fleming--Harrington
 #'   b-exponents, with the same ordering and default as `fh_weights_a`.
+#' @param initial_distribution Optional known initial distribution for
+#'   multi-state models: a vector of probabilities, one per state in the order
+#'   `1, ..., num_states`, summing to one. It is used in every leaf instead of
+#'   the estimated initial distribution (for example `c(1, 0, 0)` when every
+#'   individual starts in state 1 for a three-state model), also without left 
+#'   truncation. `NULL` (the default) estimates the initial distribution from
+#'   the observations entering at time zero.
+#'
+#' @section Left truncation:
+#'   Multi-state observations may enter after time zero (delayed entry). An
+#'   observation with entry time `L` and censoring time `R` is at risk on
+#'   `(L, R]`, which is how the Nelson--Aalen estimators, the splitting rules
+#'   and the leaf Kaplan--Meier estimators of the censoring distribution handle
+#'   left truncation; censoring and truncation must be independent of the jump
+#'   process given the features.
+#'
+#'   The initial distribution in a leaf is estimated from the leaf's observations
+#'   entering at time zero, as the share of them starting in each state. A leaf
+#'   without such observations uses the estimate of its nearest ancestor which has
+#'   some; for honest trees, only the estimation observations are used. If no
+#'   training observation enters at time zero, the initial distribution cannot be
+#'   estimated: `init.available` is then `FALSE` and initial distributions and
+#'   occupation probabilities are unavailable unless `initial_distribution` is
+#'   supplied. The fitted object reports `left.truncation`, `num.zero.entries`,
+#'   `init.available`, `initial.distribution` and `init.leaf.sources`, the number
+#'   of leaves whose initial distribution is estimated, inherited from an ancestor,
+#'   supplied or unavailable (summed over trees for forests). Forest predictions
+#'   average the initial distributions of the trees whose leaves have one.
+#'
+#'   Prediction errors and variable importance are not yet available for
+#'   left-truncated data, since their inverse probability of censoring weights do
+#'   not account for delayed entry; training errors are therefore not computed.
+#'   The weighted splitting rules `"petoprentice"` and `"flemingharrington"`
+#'   need some observation entering at time zero or a supplied
+#'   `initial_distribution`.
 #'
 #' @return A fitted forest object as a list with class `jf_forest`. Use
 #'   `print()` for a summary and `predict()` for predictions. When saved,
@@ -628,12 +738,15 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = NULL, min_node_size = NULL, max_depth = NULL, nsplits = 10,
                      ntrees = NULL, honest = FALSE, swr = FALSE, sample_rate = NULL, double_bootstrap = FALSE, 
                      seed = NULL, nworkers = 0, save_predictions = TRUE, num_event_times = 0, state_weights = NULL,
-                     fh_weights_a = NULL, fh_weights_b = NULL, splitrule_par = NULL) {
+                     fh_weights_a = NULL, fh_weights_b = NULL, splitrule_par = NULL, initial_distribution = NULL) {
   lhs <- as.character(formula[[2]])
   splitrule_par <- normalize_splitrule_par(splitrule_par)
   max_depth <- normalize_max_depth(max_depth)
   if (lhs[1] != "MM" && (!is.null(fh_weights_a) || !is.null(fh_weights_b))) {
     stop("fh_weights_a and fh_weights_b are only valid for multi-state models")
+  }
+  if (lhs[1] != "MM" && !is.null(initial_distribution)) {
+    stop("initial_distribution is only valid for multi-state models")
   }
   if (lhs[1] %in% c("MM", "Surv") && length(splitrule_par) > 0) {
     stop("splitrule_par is only valid for regression models")
@@ -818,9 +931,13 @@ jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry 
       processed_data <- preprocess_data(feature_data)
     }
 
-    # determine number of states and max_response_length
-    max_response_length <- max(sapply(data, function(e) length(e$states)))
-    num_states <- length(unique(unlist(lapply(data, '[[', "states"))))
+    # validate the jump data and determine the number of states, max_response_length and the entry times
+    jump <- validate_jump_data(data, nrow(feature_data), "jfforest")
+    data <- jump$data
+    max_response_length <- jump$max_response_length
+    num_states <- jump$num_states
+    initial_distribution <- validate_supplied_initial_distribution(initial_distribution, num_states, "jfforest")
+    check_weighted_splitrule_initial(splitrule, jump, initial_distribution, "jfforest")
     if (is.null(state_weights)) {
       state_weights <- numeric(0)
     }
@@ -830,7 +947,8 @@ jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry 
     result <- JFCppForestMultistate(data, max_response_length, num_states, processed_data$data, mtry, min_node_size,
                             max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, feature_indices,
                             processed_data$categorical, processed_data$unique_values, seed, nworkers, save_predictions, 
-                            state_weights, num_event_times, fh_weights_a, fh_weights_b)
+                            state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution)
+    inform_left_truncation(jump, initial_distribution)
     result$categorical.levels <- processed_data$categorical_levels
     result$predictions <- as_jf_multistate_predictions(result$predictions, result$unique.event.times, result$num.states)
     result$oob.predictions <- as_jf_multistate_predictions(result$oob.predictions, result$unique.event.times, result$num.states)
@@ -839,6 +957,180 @@ jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry 
 
   } else {
     stop("Type of tree not recognised from the formula.")
+  }
+}
+
+# Validates multi-state jump data and returns it in the form expected by the C++ code (each trajectory a list whose
+# first two elements are `times` and `states`), together with its dimensions and entry (left-truncation) information.
+# The first time of a trajectory is its entry time L (zero without left truncation), and the trajectory is at risk on
+# (L, R], so its first jump or censoring time must be strictly after L. `max_states` bounds the states in new data.
+validate_jump_data <- function(jump_data, num_obs, caller, max_states = NULL) {
+  fail <- function(...) stop(paste0(caller, "(): ", ...), call. = FALSE)
+  which_text <- function(indices) {
+    shown <- utils::head(indices, 5L)
+    paste0(paste(shown, collapse = ", "), if (length(indices) > length(shown)) ", ..." else "")
+  }
+  if (!is.list(jump_data) || is.data.frame(jump_data) || length(jump_data) == 0L) {
+    fail("the jump data must be a non-empty list with one trajectory per observation, each a list with ",
+         "elements `times` and `states`.")
+  }
+  if (!is.null(num_obs) && length(jump_data) != num_obs) {
+    fail("the jump data contain ", length(jump_data), " trajectories, but the feature data have ", num_obs,
+         " rows. Supply one trajectory per row of the feature data.")
+  }
+
+  # trajectories are read by name, falling back on position for unnamed lists
+  component <- function(path, name, position) {
+    if (!is.list(path)) {
+      return(NULL)
+    }
+    path_names <- names(path)
+    if (!is.null(path_names) && name %in% path_names) {
+      return(path[[name]])
+    }
+    if ((is.null(path_names) || all(path_names == "")) && length(path) >= position) {
+      return(path[[position]])
+    }
+    NULL
+  }
+  times_list <- lapply(jump_data, component, name = "times", position = 1L)
+  states_list <- lapply(jump_data, component, name = "states", position = 2L)
+  missing_parts <- which(vapply(times_list, is.null, logical(1)) | vapply(states_list, is.null, logical(1)))
+  if (length(missing_parts) > 0L) {
+    fail("every trajectory must be a list with elements `times` and `states`; observation(s) ",
+         which_text(missing_parts), " do not.")
+  }
+
+  lens <- lengths(times_list)
+  if (any(lens == 0L)) {
+    fail("every trajectory needs at least an entry time and state; observation(s) ", which_text(which(lens == 0L)),
+         " are empty.")
+  }
+  if (any(lens != lengths(states_list))) {
+    fail("`times` and `states` must have the same length; they differ for observation(s) ",
+         which_text(which(lens != lengths(states_list))), ".")
+  }
+  if (any(lens > 255L)) {
+    fail("a trajectory may contain at most 255 times and states; observation(s) ", which_text(which(lens > 255L)),
+         " contain more.")
+  }
+
+  all_times <- unlist(times_list, use.names = FALSE)
+  all_states <- unlist(states_list, use.names = FALSE)
+  if (!is.numeric(all_times) || any(!is.finite(all_times))) {
+    fail("all times must be finite numbers.")
+  }
+  if (!is.numeric(all_states) || anyNA(all_states) || any(all_states != floor(all_states)) ||
+      any(all_states < 1) || any(all_states > 255)) {
+    fail("states must be coded as integers 1, 2, ..., K (at most 255 states).")
+  }
+  num_states <- as.integer(max(all_states))
+  if (!is.null(max_states)) {
+    max_states <- as.integer(max_states)   # fitted forests store the number of states as a raw byte
+  }
+  if (!is.null(max_states) && num_states > max_states) {
+    fail("the jump data contain state ", num_states, ", but the fitted model has only ", max_states, " states.")
+  }
+
+  path_ids <- rep.int(seq_along(lens), lens)
+  ends <- cumsum(lens)
+  starts <- ends - lens + 1L
+  entry_times <- all_times[starts]
+  if (any(entry_times < 0)) {
+    fail("entry times (the first time of each trajectory) must be non-negative; observation(s) ",
+         which_text(which(entry_times < 0)), " start before time zero.")
+  }
+  if (length(all_times) > 1L) {
+    steps <- diff(all_times)
+    same_path <- path_ids[-1L] == path_ids[-length(path_ids)]
+    decreasing <- unique(path_ids[-1L][same_path & steps < 0])
+    if (length(decreasing) > 0L) {
+      fail("times must be non-decreasing within each trajectory; observation(s) ", which_text(decreasing), " are not.")
+    }
+  }
+  followed <- which(lens >= 2L)
+  at_entry <- followed[all_times[starts[followed] + 1L] <= entry_times[followed]]
+  if (length(at_entry) > 0L) {
+    fail("the first jump or censoring time must be strictly after the entry time (the first time), since a ",
+         "trajectory is at risk on (entry time, censoring time]; observation(s) ", which_text(at_entry), " are not.")
+  }
+
+  # the C++ code reads the first two elements of each trajectory by position
+  canonical <- vapply(jump_data, function(path) {
+    path_names <- names(path)
+    length(path) >= 2L && (is.null(path_names) || all(path_names == "") ||
+                             identical(path_names[1:2], c("times", "states")))
+  }, logical(1))
+  if (!all(canonical)) {
+    jump_data[!canonical] <- Map(function(times, states) list(times = times, states = states),
+                                 times_list[!canonical], states_list[!canonical])
+  }
+
+  list(data = jump_data, max_response_length = max(lens), num_states = num_states,
+       left_truncated = any(entry_times > 0), num_zero_entries = sum(entry_times == 0))
+}
+
+# Validates a known initial distribution supplied when fitting a multi-state model (NULL means "estimate it").
+validate_supplied_initial_distribution <- function(initial_distribution, num_states, caller) {
+  if (is.null(initial_distribution)) {
+    return(numeric(0))
+  }
+  fail <- function(...) stop(paste0(caller, "(): ", ...), call. = FALSE)
+  if (!is.numeric(initial_distribution) || is.complex(initial_distribution) || !is.null(dim(initial_distribution))) {
+    fail("`initial_distribution` must be a numeric vector with one probability per state, such as c(1, 0, 0).")
+  }
+  if (length(initial_distribution) != num_states) {
+    fail("`initial_distribution` must contain ", num_states, " probabilities (one per state); received ",
+         length(initial_distribution), ".")
+  }
+  if (any(!is.finite(initial_distribution)) || any(initial_distribution < 0 | initial_distribution > 1)) {
+    fail("`initial_distribution` must contain finite probabilities between zero and one.")
+  }
+  if (abs(sum(initial_distribution) - 1) > sqrt(.Machine$double.eps)) {
+    fail("the probabilities in `initial_distribution` must sum to one.")
+  }
+  as.numeric(initial_distribution)
+}
+
+# Informs about consequences of the entry times when fitting a multi-state model.
+inform_left_truncation <- function(jump, initial_distribution) {
+  if (jump$left_truncated) {
+    message("The jump data are left-truncated: ", jump$num_zero_entries, " of ", length(jump$data),
+            " trajectories enter at time zero. Prediction errors and variable importance are not yet available ",
+            "for left-truncated data, so no errors were computed.")
+  }
+  if (jump$num_zero_entries == 0 && length(initial_distribution) == 0) {
+    message("No trajectory enters at time zero, so the initial distribution cannot be estimated ",
+            "(init.available = FALSE): initial distributions (compute_initial = TRUE) and occupation ",
+            "probabilities are unavailable. Supply a known `initial_distribution` to obtain them.")
+  }
+}
+
+# The occupation-probability weighted splitting rules need some initial distribution to compute occupation
+# probabilities. Nodes without entries at time zero use their nearest ancestor's (or the pooled) distribution.
+check_weighted_splitrule_initial <- function(splitrule, jump, initial_distribution, caller) {
+  if (isTRUE(splitrule %in% c("petoprentice", "flemingharrington")) && jump$num_zero_entries == 0 &&
+      length(initial_distribution) == 0) {
+    stop(caller, "(): the ", splitrule, " splitting rule weights by occupation probabilities, which need an ",
+         "initial distribution, but no trajectory enters at time zero. Supply a known `initial_distribution` ",
+         "or choose another splitting rule.", call. = FALSE)
+  }
+}
+
+# Refuses error and importance calculations for left-truncated data (see inform_left_truncation).
+stop_if_left_truncated <- function(model, caller, what = "Prediction errors") {
+  if (isTRUE(model$left.truncation)) {
+    stop(caller, "(): ", what, " are not yet available for models fitted to left-truncated data ",
+         "(trajectories entering after time zero), because the censoring weights do not yet account for ",
+         "delayed entry.", call. = FALSE)
+  }
+}
+
+# Refuses compute_initial = TRUE when no initial distribution can be estimated or was supplied.
+stop_if_initial_unavailable <- function(model, compute_initial, caller) {
+  if (compute_initial && isFALSE(model$init.available)) {
+    stop(caller, "(): the initial distribution is unavailable because no training trajectory enters at time ",
+         "zero (init.available = FALSE). Refit with a known `initial_distribution` to obtain it.", call. = FALSE)
   }
 }
 
@@ -892,6 +1184,10 @@ normalize_max_depth <- function(max_depth) {
 #'   valid for survival and multi-state forests. Estimates are averages of
 #'   leaf Kaplan-Meier censoring survival probabilities.
 #' @param compute_initial Should predicted initial distributions also be returned?
+#'   With left truncation, a leaf without observations entering at time zero
+#'   uses its nearest ancestor's estimate; an initial distribution that cannot be
+#'   estimated at all is `NA`. Requesting initial distributions from a model with
+#'   `init.available = FALSE` is an error.
 #'   For multi-state forests with deferred predictions, this also controls
 #'   whether they are computed during the prediction call. Defaults to
 #'   `FALSE`; only valid for multi-state forests.
@@ -938,6 +1234,9 @@ normalize_max_depth <- function(max_depth) {
 #'
 # the main function for predicting with forests
 jfforest.predict <- function(forest_list, new_data = NULL, compute_censoring = FALSE, compute_initial = FALSE) {
+  if (forest_list$tree.type == "Multi-state") {
+    stop_if_initial_unavailable(forest_list, compute_initial, "jfforest.predict")
+  }
   # if new data is not supplied and predictions are already computed, return predictions based on training data
   if (is.null(new_data) & !is.null(forest_list$predictions)) {
     if (forest_list$tree.type != "Multi-state") {
@@ -1041,6 +1340,13 @@ jfforest.predict <- function(forest_list, new_data = NULL, compute_censoring = F
 #'   inverse censoring probability weights. Training errors use OOB censoring
 #'   estimates; new-data errors use censoring estimates from all trees.
 #'
+#'   Multi-state errors are not yet available for left-truncated data, whether
+#'   the model was fitted to such data or `jump_data` contains observations
+#'   entering after time zero: their censoring weights do not yet account for
+#'   delayed entry. A model fitted to left-truncated data can still be evaluated
+#'   on new observations followed from time zero, provided that every prediction
+#'   has an initial distribution.
+#'
 #' @return A named list of error metrics. Smaller losses are better; larger
 #'   `R2` is better.
 #'
@@ -1099,6 +1405,7 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
       }
     }
     if (forest_list$tree.type == "Multi-state") {
+      stop_if_left_truncated(forest_list, "jfforest.error", "OOB prediction errors")
       if (!is.null(forest_list$ibs) && is.null(state_weights)) {
         return(list("IBS.error" = forest_list$ibs,
                     "normalised.IBS.error" = forest_list$ibs.normalised,
@@ -1133,10 +1440,17 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
     new_data <- new_data[, covariates, drop = FALSE]
     feature_indices <- which(names(new_data) %in% covariates) - 1
     processed_data <- preprocess_data(new_data, forest_list$categorical.levels)
-    max_response_length <- max(sapply(jump_data, function(e) length(e$states)))
     num_states <- forest_list$num.states
+    jump <- validate_jump_data(jump_data, nrow(new_data), "jfforest.error", max_states = num_states)
+    if (jump$left_truncated) {
+      stop("jfforest.error(): prediction errors are not yet available for left-truncated evaluation data ",
+           "(trajectories entering after time zero), because the censoring weights do not yet account for ",
+           "delayed entry.", call. = FALSE)
+    }
+    jump_data <- jump$data
+    max_response_length <- jump$max_response_length
     if (is.null(num_states)) {
-      num_states <- length(unique(unlist(lapply(jump_data, `[[`, "states"))))
+      num_states <- jump$num_states
     }
     if (is.null(state_weights)) {
       state_weights <- numeric(0)
@@ -1213,6 +1527,10 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
 #'   Censoring weights from the unperturbed leaf assignments are retained
 #'   when evaluating perturbed predictions.
 #'
+#'   Variable importance is not yet available for multi-state forests fitted to
+#'   left-truncated data (see [jfforest()]), because the underlying censoring
+#'   weights do not yet account for delayed entry.
+#'
 #'   The forest must have OOB observations; sampling without replacement at
 #'   `sample_rate = 1` leaves none. Survival concordance also needs comparable
 #'   survival pairs, and probability scores need observed event times.
@@ -1230,6 +1548,9 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
 #' @export
 #'
 jfforest.vimp <- function(forest_list, feature = NULL, seed = NULL, method = "permute", loss = "default") {
+  if (forest_list$tree.type == "Multi-state") {
+    stop_if_left_truncated(forest_list, "jfforest.vimp", "Variable importance measures")
+  }
   if (is.null(seed)) {
     seed <- runif(n = 1, min = 1, max = 10^6)
   }
@@ -1312,12 +1633,17 @@ print_tree <- function(tree_list, full = FALSE) {
     if (length(tree_list$unique.event.times) <= 20) {
       cat("Unique event times:", tree_list$unique.event.times, "\n")
     }
-    cat("Training error (IBS):", tree_list$ibs, "\n")
-    cat("Training error (normalised IBS):", tree_list$ibs.normalised, "\n")
-    cat("Training error (IKL):", tree_list$ikl, "\n")
-    cat("Training error (normalised IKL):", tree_list$ikl.normalised, "\n")
-    cat("Training error (IS):", tree_list$is, "\n")
-    cat("Training error (normalised IS):", tree_list$is.normalised, "\n")
+    print_entry_information(tree_list)
+    if (isTRUE(tree_list$left.truncation)) {
+      cat("Training errors: not yet available for left-truncated data\n")
+    } else {
+      cat("Training error (IBS):", tree_list$ibs, "\n")
+      cat("Training error (normalised IBS):", tree_list$ibs.normalised, "\n")
+      cat("Training error (IKL):", tree_list$ikl, "\n")
+      cat("Training error (normalised IKL):", tree_list$ikl.normalised, "\n")
+      cat("Training error (IS):", tree_list$is, "\n")
+      cat("Training error (normalised IS):", tree_list$is.normalised, "\n")
+    }
   }
 
   # print hyperparameters
@@ -1429,7 +1755,10 @@ print_forest <- function(forest_list) {
     if (length(forest_list$unique.event.times) <= 20) {
       cat("Unique event times:", forest_list$unique.event.times, "\n")
     }
-    if (!is.null(forest_list$ibs)) {
+    print_entry_information(forest_list)
+    if (isTRUE(forest_list$left.truncation)) {
+      cat("OOB errors: not yet available for left-truncated data\n")
+    } else if (!is.null(forest_list$ibs)) {
       cat("OOB error (IBS):", forest_list$ibs, "\n")
       cat("OOB error (normalised IBS):", forest_list$ibs.normalised, "\n")
       cat("OOB error (IKL):", forest_list$ikl, "\n")
@@ -1471,6 +1800,29 @@ print_forest <- function(forest_list) {
   cat("Average number of nodes:", forest_list$avg.num.nodes, "\n")
   cat("Average number of terminal nodes:", forest_list$avg.num.terminal.nodes, "\n")
   cat("Average tree depth:", forest_list$avg.tree.depth, "\n")
+}
+
+# prints left-truncation and initial-distribution information for multi-state models (nothing for ordinary data)
+print_entry_information <- function(model) {
+  if (isTRUE(model$left.truncation)) {
+    cat("Left truncation: Yes (", model$num.zero.entries, " of ", model$num.obs,
+        " trajectories enter at time zero)\n", sep = "")
+  }
+  if (!is.null(model$initial.distribution)) {
+    cat("Initial distribution: supplied (", paste(format(model$initial.distribution), collapse = ", "), ")\n", sep = "")
+  } else if (isFALSE(model$init.available)) {
+    cat("Initial distribution: unavailable (no trajectory enters at time zero)\n")
+  } else if (isTRUE(model$left.truncation)) {
+    sources <- model$init.leaf.sources
+    num_leaves <- sum(sources)
+    leaves <- if (is.null(model$num.trees)) " leaves" else " leaves (across all trees)"
+    cat("Initial distribution: estimated from trajectories entering at time zero; ",
+        sources[["ancestor"]], " of ", num_leaves, leaves, " use their nearest ancestor", sep = "")
+    if (sources[["unavailable"]] > 0) {
+      cat(" and ", sources[["unavailable"]], " have none", sep = "")
+    }
+    cat("\n")
+  }
 }
 
 # prepares the DataFrame data to be processed by the C++ struct Data

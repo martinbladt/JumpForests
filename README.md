@@ -38,7 +38,7 @@ veteran_forest <- jfforest(Surv(time, status) ~ ., data = veteran)
 The function `jfforest.predict` is used for prediction. If no new data is supplied, the function simply returns internal predictions if these are already computed during fitting. If not (`save_predictions = FALSE` in `jfforest`), the internal predictions are computed from scratch. If a new dataset is supplied, predictions on this new data are computed and returned. The function `jfforest.error` works in the same way, reporting internal error when no new data is supplied and computing the error based on new data if this is supplied. For variable importance (VIMP), use the function `jfforest.vimp`. 
 
 The main contribution of the `JumpForests` package is the extension of random forests to general multi-state models. We illustrate this using the `ebmt3` data from the `mstate` package (Putter et al., 2024). In order to fit the jump forest, the data needs to be separated into jump data and feature data.
-The feature data is simply a `data.frame` of the covariates as usual. The jump data needs to be a list of lists, each containing two vectors, `states` and `times`. The `times` vector always starts with 0.0 and contains all jump times, while `states` contains the states the individual resides in at the corresponding time.
+The feature data is simply a `data.frame` of the covariates as usual. The jump data needs to be a list of lists, each containing two vectors, `states` and `times`. The `times` vector starts with the entry time (0.0 unless the observation is left-truncated, see below) and contains all jump times, while `states` contains the states the individual resides in at the corresponding time.
 Right-censoring is handled by repeating the final observed state. The following code block prepares the `ebmt3` data to be used by `JumpForests`.
 
 ```R
@@ -83,6 +83,16 @@ To obtain error estimates as well as other relevant information about a forest, 
 ```R
 print_forest(ebmt3_forest)
 ```
+
+#### Left truncation
+
+Observations that only enter the study after time zero (delayed entry) are supplied by replacing the initial time 0.0 with the entry time `L` and the first state with the state occupied at `L`. For example, an individual entering at time 2.5 in state 2 and censored at time 7 is given by
+
+```R
+list(times = c(2.5, 7), states = c(2L, 2L))
+```
+
+Such an observation is at risk on `(L, R]`, so its first jump or censoring time must be strictly after `L`. The Nelson-Aalen estimators, the splitting rules and the censoring estimates all account for the delayed entry. The initial distribution in a leaf is estimated from the observations entering at time zero; a leaf without such observations uses the estimate of its nearest ancestor. If no observation enters at time zero, supply a known initial distribution, e.g. `initial_distribution = c(1, 0, 0)`, to obtain initial distributions and occupation probabilities. Prediction errors and variable importance are not yet available for left-truncated data.
 
 For more in-depth examples of how to use the package for multi-state models, see [Example.html](Example/Example.html) or [Example.rmd](Example/Example.rmd).
 

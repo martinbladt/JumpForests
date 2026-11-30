@@ -28,6 +28,10 @@ applies when \code{new_data} is supplied; for multi-state trees it also applies
 to training predictions.}
 
 \item{compute_initial}{Should predicted initial distributions also be returned?
+With left truncation, a leaf without observations entering at time zero
+uses its nearest ancestor's estimate; an initial distribution that cannot be
+estimated at all is \code{NA}. Requesting initial distributions from a model with
+\code{init.available = FALSE} is an error.
 Defaults to \code{FALSE}; only valid for multi-state trees.}
 }
 \value{

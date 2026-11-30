@@ -73,4 +73,11 @@ Without \code{new_data}, errors are the stored training errors. With
 \code{new_data}, predictions and errors are computed on those observations.
 Survival and multi-state probability scores account for censoring using
 inverse censoring probability weights estimated by the fitted tree.
+
+Multi-state errors are not yet available for left-truncated data, whether
+the model was fitted to such data or \code{jump_data} contains observations
+entering after time zero: their censoring weights do not yet account for
+delayed entry. A model fitted to left-truncated data can still be evaluated
+on new observations followed from time zero, provided that every prediction
+has an initial distribution.
 }

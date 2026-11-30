@@ -30,6 +30,10 @@ valid for survival and multi-state forests. Estimates are averages of
 leaf Kaplan-Meier censoring survival probabilities.}
 
 \item{compute_initial}{Should predicted initial distributions also be returned?
+With left truncation, a leaf without observations entering at time zero
+uses its nearest ancestor's estimate; an initial distribution that cannot be
+estimated at all is \code{NA}. Requesting initial distributions from a model with
+\code{init.available = FALSE} is an error.
 For multi-state forests with deferred predictions, this also controls
 whether they are computed during the prediction call. Defaults to
 \code{FALSE}; only valid for multi-state forests.}

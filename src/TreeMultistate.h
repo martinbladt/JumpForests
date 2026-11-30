@@ -14,12 +14,29 @@ struct MultistateValidJumpInfo {
 };
 
 struct MultistateResponseData {
-  vector<uint8_t> initial_state_ids;                    // zero-indexed initial state for every observation
+  vector<uint8_t> initial_state_ids;                    // zero-indexed state at entry for every observation
   vector<size_t> transition_offsets;                    // offsets into transition_ids, with one final end position
   vector<size_t> transition_ids;                        // flattened event-time and transition-matrix indices
   vector<size_t> censoring_risk_ids;                    // flattened event-time and state index, or the risk-array size
+  /*
+    flattened entry-time and state index, or the risk-array size if the trajectory enters after the final event time.
+    An index below num_states means entry at time zero, which places the observation in the time-zero row of the at-risk
+    array. That row therefore holds exactly the observations used by the initial-distribution estimator.
+  */
+  vector<size_t> entry_risk_ids;
+  bool has_delayed_entry = false;                       // true if some trajectory enters after time zero
+  vector<double> zero_entry_distribution;               // state distribution among all entries at time zero (empty if none)
   vector<MultistateValidJumpInfo> valid_jumps;          // valid transitions with zero-indexed and flattened indices
   vector<size_t> feature_indices;                       // the feature IDs sampled repeatedly while growing
+};
+
+// where the initial distribution of a node comes from (saved for every node; internal nodes use InternalNode)
+enum class InitialDistributionSource : uint8_t {
+  InternalNode = 0,     // the node is not a leaf
+  Estimated = 1,        // estimated from the leaf's own observations entering at time zero
+  Ancestor = 2,         // the leaf has no entries at time zero and uses the nearest ancestor with such entries
+  Supplied = 3,         // a known initial distribution supplied by the user
+  Unavailable = 4       // neither the leaf nor any ancestor has entries at time zero
 };
 
 shared_ptr<const MultistateResponseData> prepareMultistateResponseData(
@@ -34,7 +51,9 @@ public:
             shared_ptr<const MultistateResponseData> response_data = nullptr,
             shared_ptr<const vector<size_t>> censoring_endpoint_ids = nullptr,
             shared_ptr<const vector<double>> fh_weights_a = nullptr,
-            shared_ptr<const vector<double>> fh_weights_b = nullptr);
+            shared_ptr<const vector<double>> fh_weights_b = nullptr,
+            shared_ptr<const vector<double>> supplied_initial_distribution = nullptr,
+            shared_ptr<const vector<size_t>> censoring_entry_ids = nullptr);
 
   const vector<double>& getEventTimes() const {
     return *unique_event_times;
@@ -56,6 +75,10 @@ public:
   }
   const vector<vector<double>>& getInitDist() const {
     return init_dist;
+  }
+  // one entry per node, see InitialDistributionSource
+  const vector<uint8_t>& getInitSources() const {
+    return init_sources;
   }
 
   // prediction for multi-state trees
@@ -90,7 +113,9 @@ private:
                                                         // each vector being a flattened array of length num_states^2
   vector<vector<double>> KM_censoring;                  // the Kaplan-Meier estimate at the unique_event_times for the censoring distribution 
   vector<vector<double>> KM_censoring_full;             // the Kaplan-Meier estimate at the censoring_times for the censoring distribution
-  vector<vector<double>> init_dist;                     // estimated initial distribution in each node
+  vector<vector<double>> init_dist;                     // estimated initial distribution in each node (NaN if unavailable)
+  vector<uint8_t> init_sources;                         // source of the initial distribution in each node
+  shared_ptr<const vector<double>> supplied_initial_distribution;   // known initial distribution used in every leaf, if supplied
   vector<uint32_t> censoring_indices;                   // compact estimation sample retained for lazy forest censoring
   bool forest_tree;                                     // forest predictions route rows and do not retain one leaf ID per row
   bool censoring_km_ready = false;                      // prevents an empty retained sample from looking like completed work
@@ -106,6 +131,7 @@ private:
   shared_ptr<const MultistateResponseData> response_data;
   vector<size_t> event_censoring_time_ids;                  // maps event times to the corresponding position in the censoring grid
   shared_ptr<const vector<size_t>> censoring_endpoint_ids;  // forest-shared endpoint positions in the censoring grid
+  shared_ptr<const vector<size_t>> censoring_entry_ids;     // forest-shared entry positions in the censoring grid
   vector<vector<size_t>> jump_event_time_ids;               // parent-node times with a nonzero count for each valid transition
   bool multistate_data_prepared = false;
 
@@ -113,10 +139,21 @@ private:
   vector<size_t> num_jumps;                       // number of jumps at each unique event time (flattened matrices)
   vector<size_t> num_at_risk;                     // number of individuals residing in each state at each unique event time
   vector<size_t> num_censored;                    // exact censoring counts at each unique event time and state
+  vector<size_t> num_entered;                     // delayed entries at each unique event time and state (left truncation only)
   vector<size_t> num_jumps_daughter;              // reusable jump counts for one possible daughter node
   vector<size_t> num_at_risk_daughter;            // reusable at-risk counts for one possible daughter node
+  vector<size_t> num_entered_daughter;            // reusable delayed-entry counts for one possible daughter node
+  vector<size_t> parent_entries_by_state;         // all entries (at zero or later) by state in the parent node, used by "conserve"
   vector<size_t> current_num_at_risk;             // rolling state counts used when materialising an at-risk array
   vector<double> parent_occupation_probs;         // pooled parent-node occupation probabilities used by weighted rules
+
+  /*
+    the initial distribution of the nearest ancestor with entries at time zero, one per node and aligned with node_obs.
+    The estimation version uses the observations that estimate the leaves (the holdout sample for honest trees), the
+    splitting version the observations used to place the splits (used by the occupation-probability weighted rules).
+  */
+  vector<vector<double>> inherited_estimation_init;
+  vector<vector<double>> inherited_split_init;
 
   enum class MultistateSplitRule : uint8_t {
     LogRank,
@@ -132,10 +169,15 @@ private:
   // growing multi-state trees
   void reserveTreeMemory(size_t num_obs);                         // reserves the vectors which receive one entry per tree node
   void prepareMultistateData();                                   // constructs the compact response representation above
-  void addObservationToQuantities(size_t observation, vector<size_t>& jumps, vector<size_t>& at_risk, vector<size_t>& censored);  // adds one response path to a set of sufficient statistics
-  void materialiseAtRisk(const vector<size_t>& jumps, const vector<size_t>& censored, vector<size_t>& at_risk);
+  void addObservationToQuantities(size_t observation, vector<size_t>& jumps, vector<size_t>& at_risk,
+                                  vector<size_t>& censored, vector<size_t>& entered);   // adds one response path to a set of sufficient statistics
+  void materialiseAtRisk(const vector<size_t>& jumps, const vector<size_t>& censored, const vector<size_t>& entered,
+                         vector<size_t>& at_risk);
+  void resetDaughterQuantities();                                 // zeroes the reusable daughter workspaces before a new candidate split
   void prepareJumpEventTimeIDs();                                 // skips empty event times while scoring candidate splits
-  void prepareSplitOccupationProbabilities();                     // computes the pooled parent-node occupation probabilities
+  void prepareSplitOccupationProbabilities(const vector<double>& initial_distribution);   // computes the pooled parent-node occupation probabilities
+  vector<double> zeroEntryDistribution(const vector<size_t>& indices) const;  // state distribution among entries at time zero (empty if none)
+  vector<double> nodeSplitInitialDistribution(size_t node_index) const;      // own or inherited initial distribution of the splitting sample
   void computeMultistateQuantities(const vector<size_t>& indices, vector<size_t>& jumps, vector<size_t>& at_risk);                // computes the number at risk and the number of jumps at the unique_event_times
   void makeLeaf(size_t node_index);                               // helper function for making a node a leaf
   bool createSplit(size_t node_index) override;                   // returns true if leaf, computes best split
@@ -162,16 +204,22 @@ private:
     vector<size_t>().swap(num_jumps);
     vector<size_t>().swap(num_at_risk);
     vector<size_t>().swap(num_censored);
+    vector<size_t>().swap(num_entered);
     vector<size_t>().swap(num_jumps_daughter);
     vector<size_t>().swap(num_at_risk_daughter);
+    vector<size_t>().swap(num_entered_daughter);
+    vector<size_t>().swap(parent_entries_by_state);
     vector<size_t>().swap(current_num_at_risk);
     vector<double>().swap(parent_occupation_probs);
+    vector<vector<double>>().swap(inherited_estimation_init);
+    vector<vector<double>>().swap(inherited_split_init);
     response_data.reset();
     vector<vector<size_t>>().swap(jump_event_time_ids);
     response_event_time_ids.reset();
     if (save_predictions) {
       censoring_km_ready = true;
       censoring_endpoint_ids.reset();
+      censoring_entry_ids.reset();
     }
 
     // the vectors below remain part of the fitted tree, but their spare capacity is no longer needed after growing
@@ -183,12 +231,13 @@ private:
     prediction_node_IDs.shrink_to_fit();
     na.shrink_to_fit();
     init_dist.shrink_to_fit();
+    init_sources.shrink_to_fit();
     KM_censoring.shrink_to_fit();
     KM_censoring_full.shrink_to_fit();
   }
 };
 
-vector<double> uniqueEventTimesMultistate(const vector<double>& times, const vector<uint8_t>& states);
+vector<double> uniqueEventTimesMultistate(const vector<double>& times, const vector<uint8_t>& states, size_t max_response_length);
 vector<double> uniqueCensoringTimesMultistate(const vector<double>& unique_event_times, const vector<double>& times, const vector<size_t>& last_observed_times);
 vector<size_t> computeResponseEventTimeIDsMultistate(const vector<double>& unique_event_times, const vector<double>& times,
                                                      const vector<uint8_t>& states, uint8_t max_response_length);

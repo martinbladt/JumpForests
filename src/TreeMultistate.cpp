@@ -46,13 +46,20 @@ MultistateTree::MultistateTree(shared_ptr<vector<double>> unique_event_times, sh
                                shared_ptr<const MultistateResponseData> response_data,
                                shared_ptr<const vector<size_t>> censoring_endpoint_ids,
                                shared_ptr<const vector<double>> fh_weights_a,
-                               shared_ptr<const vector<double>> fh_weights_b) :
+                               shared_ptr<const vector<double>> fh_weights_b,
+                               shared_ptr<const vector<double>> supplied_initial_distribution,
+                               shared_ptr<const vector<size_t>> censoring_entry_ids) :
     unique_event_times {unique_event_times}, response_event_time_ids {response_event_time_ids}, num_states {num_states},
     dim {static_cast<size_t>(num_states) * num_states}, save_predictions {save_predictions},
+    supplied_initial_distribution {std::move(supplied_initial_distribution)},
     forest_tree {response_data != nullptr},
     fh_weights_a {std::move(fh_weights_a)}, fh_weights_b {std::move(fh_weights_b)},
     response_data {std::move(response_data)},
-    censoring_endpoint_ids {std::move(censoring_endpoint_ids)} {
+    censoring_endpoint_ids {std::move(censoring_endpoint_ids)},
+    censoring_entry_ids {std::move(censoring_entry_ids)} {
+    if (this->supplied_initial_distribution != nullptr && this->supplied_initial_distribution->size() != num_states) {
+        throw runtime_error("The supplied initial distribution must contain one probability per state");
+    }
     this->node_obs.push_back(std::move(subset_indices));
     this->holdout_node_obs.push_back(std::move(estimation_indices));
     this->num_unique_event_times = unique_event_times->size();
@@ -118,11 +125,29 @@ shared_ptr<const MultistateResponseData> prepareMultistateResponseData(const Dat
     result->transition_offsets.resize(num_obs + 1);
     result->transition_ids.reserve(num_obs);   // roughly one transition per observation is a useful initial estimate
     result->censoring_risk_ids.assign(num_obs, risk_array_size);
+    result->entry_risk_ids.assign(num_obs, risk_array_size);
+    vector<size_t> zero_entry_counts(num_states, 0);
+    size_t num_zero_entries = 0;
 
     for (size_t i = 0; i < num_obs; ++i) {
         size_t response_index = i * max_response_length;
         result->initial_state_ids[i] = states[response_index] - 1;
         result->transition_offsets[i] = result->transition_ids.size();
+
+        /*
+          the response ID of the first position is the entry time on the event-time grid: zero for an observation that
+          enters at time zero and otherwise the first grid time after its entry (see computeResponseEventTimeIDsMultistate)
+        */
+        size_t entry_time_id = response_event_time_ids[response_index];
+        if (entry_time_id == 0) {
+            ++zero_entry_counts[result->initial_state_ids[i]];
+            ++num_zero_entries;
+        } else {
+            result->has_delayed_entry = true;
+        }
+        if (entry_time_id < num_unique_event_times) {
+            result->entry_risk_ids[i] = entry_time_id * num_states + result->initial_state_ids[i];
+        }
 
         for (size_t j = 1; j < max_response_length && states[response_index + j] != 0; ++j) {
             size_t current_state = static_cast<size_t>(states[response_index + j] - 1);
@@ -145,6 +170,14 @@ shared_ptr<const MultistateResponseData> prepareMultistateResponseData(const Dat
     }
     result->transition_offsets[num_obs] = result->transition_ids.size();
     result->transition_ids.shrink_to_fit();
+
+    // the pooled initial distribution of all entries at time zero is the final fallback for the weighted splitting rules
+    if (num_zero_entries > 0) {
+        result->zero_entry_distribution.resize(num_states);
+        for (size_t state = 0; state < num_states; ++state) {
+            result->zero_entry_distribution[state] = static_cast<double>(zero_entry_counts[state]) / static_cast<double>(num_zero_entries);
+        }
+    }
     return result;
 }
 
@@ -168,6 +201,7 @@ void MultistateTree::reserveTreeMemory(size_t num_obs) {
     depths.reserve(max_num_nodes);
     na.reserve(max_num_nodes);
     init_dist.reserve(max_num_nodes);
+    init_sources.reserve(max_num_nodes);
     if (save_predictions) {
         KM_censoring_full.reserve(max_num_nodes);
         if (!forest_tree) {
@@ -189,6 +223,17 @@ void MultistateTree::prepareMultistateData() {
             throw runtime_error("Multi-state response-time IDs are missing");
         }
         response_data = prepareMultistateResponseData(*data, *response_event_time_ids, num_unique_event_times, num_states);
+    }
+
+    /*
+      the root has no ancestor for leaf estimation. For the occupation-probability weighted splitting rules, a root without
+      entries at time zero falls back on the pooled distribution of all such entries in the data (empty if there are none)
+    */
+    inherited_estimation_init.assign(1, vector<double>());
+    inherited_split_init.assign(1, response_data->zero_entry_distribution);
+    if (response_data->has_delayed_entry) {
+        num_entered.assign(num_unique_event_times * num_states, 0);
+        num_entered_daughter.assign(num_unique_event_times * num_states, 0);
     }
 
     // retain the exact estimation sample, including bootstrap multiplicities, if censoring is computed lazily
@@ -220,6 +265,13 @@ void MultistateTree::prepareMultistateData() {
         splitrule_id = MultistateSplitRule::LogRank;
     }
 
+    // the weighted rules need occupation probabilities, which cannot be computed without some initial distribution
+    if ((splitrule_id == MultistateSplitRule::PetoPrentice || splitrule_id == MultistateSplitRule::FlemingHarrington) &&
+        supplied_initial_distribution == nullptr && response_data->zero_entry_distribution.empty()) {
+        throw runtime_error("The petoprentice and flemingharrington splitting rules need trajectories entering at time zero "
+                            "or a supplied initial distribution");
+    }
+
     if (splitrule_id == MultistateSplitRule::FlemingHarrington) {
         if (fh_weights_a == nullptr || fh_weights_b == nullptr ||
             fh_weights_a->size() != num_states || fh_weights_b->size() != num_states) {
@@ -237,9 +289,18 @@ void MultistateTree::prepareMultistateData() {
     multistate_data_prepared = true;
 }
 
-void MultistateTree::addObservationToQuantities(size_t observation, vector<size_t>& jumps, vector<size_t>& at_risk, vector<size_t>& censored) {
-    // the first row of at_risk temporarily holds the initial state counts and remains the time-zero row
-    ++at_risk[response_data->initial_state_ids[observation]];
+void MultistateTree::addObservationToQuantities(size_t observation, vector<size_t>& jumps, vector<size_t>& at_risk,
+                                                vector<size_t>& censored, vector<size_t>& entered) {
+    /*
+      the first row of at_risk holds the state counts of the observations entering at time zero and remains the time-zero
+      row. A left-truncated observation instead joins the risk set at the first event time after its entry time
+    */
+    size_t entry_id = response_data->entry_risk_ids[observation];
+    if (entry_id < num_states) {
+        ++at_risk[entry_id];
+    } else if (entry_id < entered.size()) {
+        ++entered[entry_id];
+    }
 
     // censoring actually occurs
     size_t censoring_id = response_data->censoring_risk_ids[observation];
@@ -253,7 +314,10 @@ void MultistateTree::addObservationToQuantities(size_t observation, vector<size_
     }
 }
 
-void MultistateTree::materialiseAtRisk(const vector<size_t>& jumps, const vector<size_t>& censored, vector<size_t>& at_risk) {
+void MultistateTree::materialiseAtRisk(const vector<size_t>& jumps, const vector<size_t>& censored, const vector<size_t>& entered,
+                                       vector<size_t>& at_risk) {
+    const bool delayed_entry = response_data->has_delayed_entry;
+
     // start with the state counts at time zero and update these counts as time advances
     current_num_at_risk.assign(at_risk.begin(), at_risk.begin() + num_states);
     for (size_t t = 1; t < num_unique_event_times; ++t) {
@@ -268,8 +332,19 @@ void MultistateTree::materialiseAtRisk(const vector<size_t>& jumps, const vector
             }
         }
 
-        // censoring at t removes an individual before the at-risk counts at t are stored
+        /*
+          a delayed entry joins the risk set at the first event time after its entry time, i.e. it is at risk on (L, R].
+          Entries are added before censoring is removed, so an observation entering and leaving at the same grid time
+          is never counted (and unsigned counts cannot wrap around)
+        */
         size_t risk_index = t * num_states;
+        if (delayed_entry) {
+            for (size_t state = 0; state < num_states; ++state) {
+                current_num_at_risk[state] += entered[risk_index + state];
+            }
+        }
+
+        // censoring at t removes an individual before the at-risk counts at t are stored
         for (size_t state = 0; state < num_states; ++state) {
             current_num_at_risk[state] -= censored[risk_index + state];
             at_risk[risk_index + state] = current_num_at_risk[state];
@@ -281,11 +356,67 @@ void MultistateTree::computeMultistateQuantities(const vector<size_t>& indices, 
     jumps.assign(num_unique_event_times * dim, 0);
     at_risk.assign(num_unique_event_times * num_states, 0);
     num_censored.assign(num_unique_event_times * num_states, 0);
+    if (response_data->has_delayed_entry) {
+        num_entered.assign(num_unique_event_times * num_states, 0);
+    }
 
     for (size_t i : indices) {
-        addObservationToQuantities(i, jumps, at_risk, num_censored);
+        addObservationToQuantities(i, jumps, at_risk, num_censored, num_entered);
     }
-    materialiseAtRisk(jumps, num_censored, at_risk);
+    materialiseAtRisk(jumps, num_censored, num_entered, at_risk);
+}
+
+void MultistateTree::resetDaughterQuantities() {
+    num_jumps_daughter.assign(num_unique_event_times * dim, 0);
+    num_at_risk_daughter.assign(num_unique_event_times * num_states, 0);
+    // the parent's censoring counts have already been materialised, so the same workspace is reused for daughters
+    num_censored.assign(num_unique_event_times * num_states, 0);
+    if (response_data->has_delayed_entry) {
+        num_entered_daughter.assign(num_unique_event_times * num_states, 0);
+    }
+}
+
+// state distribution among the given observations entering at time zero (empty if none of them does)
+vector<double> MultistateTree::zeroEntryDistribution(const vector<size_t>& indices) const {
+    vector<double> counts(num_states, 0);
+    double num_zero_entries = 0;
+    for (size_t i : indices) {
+        size_t entry_id = response_data->entry_risk_ids[i];
+        if (entry_id < num_states) {
+            ++counts[entry_id];
+            ++num_zero_entries;
+        }
+    }
+    if (num_zero_entries == 0) {
+        return {};
+    }
+    for (double& count : counts) {
+        count /= num_zero_entries;
+    }
+    return counts;
+}
+
+/*
+  the initial distribution used by the occupation-probability weighted rules in a node: the supplied distribution, the
+  distribution of the node's own entries at time zero (the time-zero row of the parent at-risk counts, which must be
+  computed from the node's splitting sample before calling this) or, without such entries, the nearest ancestor's
+*/
+vector<double> MultistateTree::nodeSplitInitialDistribution(size_t node_index) const {
+    if (supplied_initial_distribution != nullptr) {
+        return *supplied_initial_distribution;
+    }
+    double num_zero_entries = 0;
+    for (size_t state = 0; state < num_states; ++state) {
+        num_zero_entries += static_cast<double>(num_at_risk[state]);
+    }
+    if (num_zero_entries == 0) {
+        return inherited_split_init[node_index];
+    }
+    vector<double> result(num_states);
+    for (size_t state = 0; state < num_states; ++state) {
+        result[state] = static_cast<double>(num_at_risk[state]) / num_zero_entries;
+    }
+    return result;
 }
 
 void MultistateTree::prepareJumpEventTimeIDs() {
@@ -304,23 +435,14 @@ void MultistateTree::prepareJumpEventTimeIDs() {
     }
 }
 
-void MultistateTree::prepareSplitOccupationProbabilities() {
+void MultistateTree::prepareSplitOccupationProbabilities(const vector<double>& initial_distribution) {
     parent_occupation_probs.assign(num_unique_event_times * num_states, 0);
-    if (num_unique_event_times == 0) {
+    if (num_unique_event_times == 0 || initial_distribution.size() != num_states) {
         return;
     }
 
-    double num_obs = 0;
-    for (size_t j = 0; j < num_states; ++j) {
-        num_obs += static_cast<double>(num_at_risk[j]);
-    }
-    if (num_obs == 0) {
-        return;
-    }
-    // compute parent-node initial probabilities
-    for (size_t j = 0; j < num_states; ++j) {
-        parent_occupation_probs[j] = static_cast<double>(num_at_risk[j]) / num_obs;
-    }
+    // the parent-node initial probabilities (own, inherited or supplied, see nodeSplitInitialDistribution)
+    copy(initial_distribution.begin(), initial_distribution.end(), parent_occupation_probs.begin());
 
     /*
       Update the probability row directly with the pooled Nelson--Aalen increments.
@@ -378,16 +500,14 @@ void MultistateTree::bestSplitContinuous(size_t node_index, size_t feature, doub
         }
     }
 
-    num_jumps_daughter.assign(num_unique_event_times * dim, 0);
-    num_at_risk_daughter.assign(num_unique_event_times * num_states, 0);
-    // the parent's censoring counts have already been materialised and can now be reused by the daughter sweep
-    num_censored.assign(num_unique_event_times * num_states, 0);
+    // the parent's censoring and entry counts have already been materialised and can now be reused by the daughter sweep
+    resetDaughterQuantities();
     vector<double> split_values(nsplits_final, -1);
     size_t current_num_obs_right = 0;
 
     for (size_t s = nsplits_final; s-- > 0;) {
         for (size_t observation : split_buckets[s]) {
-            addObservationToQuantities(observation, num_jumps_daughter, num_at_risk_daughter, num_censored);
+            addObservationToQuantities(observation, num_jumps_daughter, num_at_risk_daughter, num_censored, num_entered_daughter);
             ++current_num_obs_right;
         }
         size_t num_obs_left = current_node_obs.size() - current_num_obs_right;
@@ -395,7 +515,7 @@ void MultistateTree::bestSplitContinuous(size_t node_index, size_t feature, doub
             continue;
         }
 
-        materialiseAtRisk(num_jumps_daughter, num_censored, num_at_risk_daughter);
+        materialiseAtRisk(num_jumps_daughter, num_censored, num_entered_daughter, num_at_risk_daughter);
         split_values[s] = computeSplitValue(num_jumps_daughter, num_at_risk_daughter);
     }
 
@@ -455,18 +575,16 @@ void MultistateTree::bestSplitCategorical(size_t node_index, size_t feature, dou
             continue;
         }
 
-        num_jumps_daughter.assign(num_unique_event_times * dim, 0);
-        num_at_risk_daughter.assign(num_unique_event_times * num_states, 0);
-        // reuse the same censoring workspace which was used for the parent and earlier partitions
-        num_censored.assign(num_unique_event_times * num_states, 0);
+        // reuse the same censoring and entry workspaces which were used for the parent and earlier partitions
+        resetDaughterQuantities();
         for (size_t category = 0; category < num_partition_values; ++category) {
             if (category < 63 && ((mask >> category) & 1)) {
                 for (size_t i : category_observations[category]) {
-                    addObservationToQuantities(i, num_jumps_daughter, num_at_risk_daughter, num_censored);
+                    addObservationToQuantities(i, num_jumps_daughter, num_at_risk_daughter, num_censored, num_entered_daughter);
                 }
             }
         }
-        materialiseAtRisk(num_jumps_daughter, num_censored, num_at_risk_daughter);
+        materialiseAtRisk(num_jumps_daughter, num_censored, num_entered_daughter, num_at_risk_daughter);
         double split_val = computeSplitValue(num_jumps_daughter, num_at_risk_daughter);
 
         if (split_val > best_split_val) {
@@ -534,9 +652,23 @@ bool MultistateTree::createSplit(size_t node_index) {
 
     computeMultistateQuantities(current_node_obs, num_jumps, num_at_risk);   // update parent multi-state info
     prepareJumpEventTimeIDs();                                               // empty event times cannot affect most split rules
+
+    // own (or nearest-ancestor) initial distribution of the splitting sample, which is also passed on to the daughters
+    vector<double> split_initial_distribution = nodeSplitInitialDistribution(node_index);
+
     // the Peto-Prentice and Fleming-Harrington splitting rules both need occupation probabilities to be computed
     if (splitrule_id == MultistateSplitRule::PetoPrentice || splitrule_id == MultistateSplitRule::FlemingHarrington) {
-        prepareSplitOccupationProbabilities();
+        prepareSplitOccupationProbabilities(split_initial_distribution);
+    }
+
+    // with delayed entry, not all observations are in the time-zero row, which "conserve" uses as initial node sizes
+    if (splitrule_id == MultistateSplitRule::Conserve && response_data->has_delayed_entry) {
+        parent_entries_by_state.assign(num_at_risk.begin(), num_at_risk.begin() + num_states);
+        for (size_t t = 1; t < num_unique_event_times; ++t) {
+            for (size_t state = 0; state < num_states; ++state) {
+                parent_entries_by_state[state] += num_entered[t * num_states + state];
+            }
+        }
     }
 
     double best_split_val = -1.0;
@@ -611,7 +743,28 @@ bool MultistateTree::createSplit(size_t node_index) {
         makeLeaf(node_index);
         return true;
     }
-    
+
+    /*
+      a daughter leaf without entries at time zero uses the initial distribution of its nearest ancestor which has such
+      entries. Leaf estimates use the estimation sample: the holdout observations for honest trees and otherwise the
+      node's own observations (with bootstrap multiplicities, as in the leaf estimator)
+    */
+    vector<double> estimation_initial_distribution;
+    if (supplied_initial_distribution == nullptr) {
+        if (honest) {
+            estimation_initial_distribution = zeroEntryDistribution(holdout_node_obs[node_index]);
+        } else {
+            estimation_initial_distribution = zeroEntryDistribution(current_node_obs);
+        }
+        if (estimation_initial_distribution.empty()) {
+            estimation_initial_distribution = inherited_estimation_init[node_index];
+        }
+    }
+    inherited_estimation_init.push_back(estimation_initial_distribution);
+    inherited_estimation_init.push_back(std::move(estimation_initial_distribution));
+    inherited_split_init.push_back(split_initial_distribution);
+    inherited_split_init.push_back(std::move(split_initial_distribution));
+
     // a best split was found, update the tree
     node_sizes.push_back(best_left_indices.size());
     node_sizes.push_back(best_right_indices.size());
@@ -621,6 +774,7 @@ bool MultistateTree::createSplit(size_t node_index) {
     thresholds.push_back(std::move(best_threshold));
     na.push_back(vector<double>());
     init_dist.push_back(vector<double>());
+    init_sources.push_back(static_cast<uint8_t>(InitialDistributionSource::InternalNode));
     if (save_predictions) {
         KM_censoring_full.push_back(vector<double>());
         if (!forest_tree) {
@@ -642,15 +796,37 @@ bool MultistateTree::createSplit(size_t node_index) {
     return false;
 }
 
-// computes the initial distribution in a node
+/*
+  computes the initial distribution in a leaf. The estimator only uses the observations entering at time zero, whose
+  state counts form the time-zero row of the at-risk array computed from the leaf's estimation sample. Without such
+  observations, the leaf uses the nearest ancestor with entries at time zero; NaN marks a leaf without any such ancestor
+*/
 void MultistateTree::computeInitialDist(size_t node_index) {
-    vector<double> init_dist(num_states, 0);
-    size_t num_obs = honest ? holdout_node_obs[node_index].size() : node_obs[node_index].size();
-    double inverse_num_obs = 1.0 / static_cast<double>(num_obs);
-    for (size_t state = 0; state < num_states; ++state) {
-        init_dist[state] = static_cast<double>(num_at_risk[state]) * inverse_num_obs;
+    if (supplied_initial_distribution != nullptr) {
+        this->init_dist.push_back(*supplied_initial_distribution);
+        init_sources.push_back(static_cast<uint8_t>(InitialDistributionSource::Supplied));
+        return;
     }
-    this->init_dist.push_back(std::move(init_dist));
+
+    size_t num_zero_entries = 0;
+    for (size_t state = 0; state < num_states; ++state) {
+        num_zero_entries += num_at_risk[state];
+    }
+    if (num_zero_entries > 0) {
+        vector<double> init_dist(num_states, 0);
+        double inverse_num_obs = 1.0 / static_cast<double>(num_zero_entries);
+        for (size_t state = 0; state < num_states; ++state) {
+            init_dist[state] = static_cast<double>(num_at_risk[state]) * inverse_num_obs;
+        }
+        this->init_dist.push_back(std::move(init_dist));
+        init_sources.push_back(static_cast<uint8_t>(InitialDistributionSource::Estimated));
+    } else if (!inherited_estimation_init[node_index].empty()) {
+        this->init_dist.push_back(inherited_estimation_init[node_index]);
+        init_sources.push_back(static_cast<uint8_t>(InitialDistributionSource::Ancestor));
+    } else {
+        this->init_dist.push_back(vector<double>(num_states, numeric_limits<double>::quiet_NaN()));
+        init_sources.push_back(static_cast<uint8_t>(InitialDistributionSource::Unavailable));
+    }
 }
 
 // computes the matrix of Nelson--Aalen estimators in node node_index
@@ -685,6 +861,8 @@ void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, s
     vector<double> KM_full(num_censoring_times, 1);
     vector<size_t> num_events(num_censoring_times, 0);
     vector<size_t> num_censored_endpoints(num_censoring_times, 0);
+    vector<size_t> num_delayed_entries;       // only allocated for left-truncated data
+    size_t num_initially_at_risk = 0;         // observations at risk from time zero
     const vector<double>& times = data->getTimes();
     const vector<size_t>& last_observed_times = data->getLastObservedTimes();
     const vector<uint8_t>& censoring_states = data->getCensoringStates();
@@ -701,6 +879,31 @@ void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, s
                 lower_bound(censoring_times->begin(), censoring_times->end(), endpoint) -
                 censoring_times->begin());
         }
+
+        /*
+          a left-truncated observation is at risk of being censored on (L, R], so it joins the risk set at the first
+          censoring-grid time after its entry time. An observation entering in an absorbing state is never at risk
+        */
+        size_t entry_id = 0;
+        if (censoring_entry_ids != nullptr) {
+            entry_id = (*censoring_entry_ids)[i];
+        } else if (data->getEntryTime(i) > 0) {
+            entry_id = static_cast<size_t>(
+                upper_bound(censoring_times->begin(), censoring_times->end(), data->getEntryTime(i)) -
+                censoring_times->begin());
+        }
+        if (entry_id > endpoint_id || entry_id >= num_censoring_times) {
+            continue;
+        }
+        if (entry_id == 0) {
+            ++num_initially_at_risk;
+        } else {
+            if (num_delayed_entries.empty()) {
+                num_delayed_entries.assign(num_censoring_times, 0);
+            }
+            ++num_delayed_entries[entry_id];
+        }
+
         // no censoring or event
         if (endpoint_id >= num_censoring_times) {
             continue;
@@ -715,8 +918,11 @@ void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, s
     }
 
     // endpoints at a time remain at risk at that time and are removed before the next censoring time
-    size_t current_num_at_risk = indices.size();
+    size_t current_num_at_risk = num_initially_at_risk;
     for (size_t t = 0; t < num_censoring_times; ++t) {
+        if (!num_delayed_entries.empty()) {
+            current_num_at_risk += num_delayed_entries[t];
+        }
         double previous_KM = t == 0 ? 1.0 : KM_full[t - 1];
         double denominator = static_cast<double>(current_num_at_risk) - num_events[t];
         if (denominator > 0) {
@@ -778,6 +984,7 @@ void MultistateTree::computeCensoringKMLazy() {
     vector<uint32_t>().swap(censoring_indices);
     vector<size_t>().swap(event_censoring_time_ids);
     censoring_endpoint_ids.reset();
+    censoring_entry_ids.reset();
     censoring_km_ready = true;
 }
 
@@ -889,6 +1096,21 @@ double MultistateTree::TaroneWare(const vector<size_t>& num_jumps_daughter, cons
 
 // WARNING: This splitting rule may be completely nonsensical for multi-states (but it seems to work with the absolute value fix)
 double MultistateTree::conserve(const vector<size_t>& num_jumps_daughter, const vector<size_t>& num_at_risk_daughter) {
+    /*
+      the daughters are weighted by their initial sizes in the source state. Without left truncation these are the
+      time-zero at-risk counts; with delayed entry, every observation counts once in its state at entry
+    */
+    const bool delayed_entry = response_data->has_delayed_entry;
+    vector<size_t> daughter_entries_by_state;
+    if (delayed_entry) {
+        daughter_entries_by_state.assign(num_at_risk_daughter.begin(), num_at_risk_daughter.begin() + num_states);
+        for (size_t t = 1; t < num_unique_event_times; ++t) {
+            for (size_t state = 0; state < num_states; ++state) {
+                daughter_entries_by_state[state] += num_entered_daughter[t * num_states + state];
+            }
+        }
+    }
+
     double cons = 0;
     for (const MultistateValidJumpInfo& jump : response_data->valid_jumps) {
         double NAsum1 = 0;
@@ -918,9 +1140,9 @@ double MultistateTree::conserve(const vector<size_t>& num_jumps_daughter, const 
             sum2_jump += difference2 * at_risk2_next * NAsum2;
         }
 
-        size_t parent_initial = num_at_risk[jump.from_state];
+        size_t parent_initial = delayed_entry ? parent_entries_by_state[jump.from_state] : num_at_risk[jump.from_state];
         if (parent_initial != 0) {
-            size_t daughter_initial = num_at_risk_daughter[jump.from_state];
+            size_t daughter_initial = delayed_entry ? daughter_entries_by_state[jump.from_state] : num_at_risk_daughter[jump.from_state];
             size_t other_initial = parent_initial - daughter_initial;
             cons += (daughter_initial * sum1_jump + other_initial * sum2_jump) / parent_initial;
         }
@@ -1173,16 +1395,24 @@ vector<double> computeSphericalScoreCppMultistate(const vector<bool>& states_ind
 // miscellaneous functions related to multi-states
 //--------------------------------------------------------------------------------------
 
-// computes the vector of unique event times for multi-state data, excluding censoring times
-vector<double> uniqueEventTimesMultistate(const vector<double>& times, const vector<uint8_t>& states) {
+/*
+  computes the vector of unique event times for multi-state data, excluding censoring and (left-truncation) entry times.
+  Each padded trajectory is scanned separately, so the entry of one observation is never compared with the final
+  (padding) entry of the preceding observation
+*/
+vector<double> uniqueEventTimesMultistate(const vector<double>& times, const vector<uint8_t>& states, size_t max_response_length) {
+    if (max_response_length == 0 || times.size() != states.size() || times.size() % max_response_length != 0) {
+        throw invalid_argument("Invalid flattened multi-state response data");
+    }
     vector<double> result;
     result.push_back(0);    // 0 is always included
 
-    // start by picking out the times that are not only censoring times
-    // since 0 is the first time of every observation, we can also skip 0
-    for (size_t i = 1; i < times.size(); ++i) {
-        if (times[i] != 0 && states[i] != states[i - 1]) {
-            result.push_back(times[i]);
+    // pick out the transition times, i.e. the times that are neither entry times nor censoring times
+    for (size_t offset = 0; offset < times.size(); offset += max_response_length) {
+        for (size_t j = 1; j < max_response_length && states[offset + j] != 0; ++j) {
+            if (times[offset + j] != 0 && states[offset + j] != states[offset + j - 1]) {
+                result.push_back(times[offset + j]);
+            }
         }
     }
 
@@ -1291,6 +1521,22 @@ vector<size_t> computeResponseEventTimeIDsMultistate(const vector<double>& uniqu
             response_event_time_ids[transition_positions[j]] = mapped_transition_ids[j];
         }
 
+        /*
+          the first position holds the entry time. An observation entering at time zero belongs to the time-zero row;
+          a left-truncated observation is at risk on (L, R] and therefore joins at the first grid time after L (which
+          may be past the final grid time). Thinning can move the first transition before that time, in which case
+          entry is moved back so the observation is at risk when its first transition is counted
+        */
+        size_t entry_time_id = 0;
+        if (times[offset] > 0) {
+            entry_time_id = static_cast<size_t>(
+                upper_bound(unique_event_times.begin(), unique_event_times.end(), times[offset]) - unique_event_times.begin());
+            if (num_transitions > 0) {
+                entry_time_id = min(entry_time_id, mapped_transition_ids.front());
+            }
+        }
+        response_event_time_ids[offset] = entry_time_id;
+
         if (response_length >= 2) {
             const size_t last_index = offset + response_length - 1;
             // if censoring occurs
@@ -1342,9 +1588,11 @@ vector<bool> computeStateIndicatorsMultistate(const Data& data, const vector<siz
         if (censoring_states[i] != 0) {
             censoring_time_id = response_event_time_ids[last_observed_times[i]];
         }
+        // the state of a left-truncated trajectory is not observed before it enters (entry ID zero without truncation)
+        size_t entry_time_id = response_event_time_ids[response_offset];
 
         // for every unique event time, determine the state indicator
-        for (size_t t = 0; t < num_unique_event_times; ++t) {
+        for (size_t t = entry_time_id; t < num_unique_event_times; ++t) {
             // transitions at t change the observed state at t, while a repeated final state only marks censoring
             while (next_response_position < response_length) {
                 size_t response_index = response_offset + next_response_position;
