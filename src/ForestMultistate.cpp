@@ -55,7 +55,8 @@ double sphericalLossVIMP(const vector<double>& occupation, size_t time_offset, s
   VIMP scoring needs a single observed state ID at each time. Sweep each response path directly instead of first creating
   N*T*S packed indicators and then searching every state entry to recover the one true ID.
 */
-vector<uint8_t> observedStateIDsVIMP(const Data& data, const vector<size_t>& response_event_time_ids, size_t num_event_times) {
+vector<uint8_t> observedStateIDsVIMP(const Data& data, const vector<size_t>& response_event_time_ids, const vector<double>& event_times) {
+    const size_t num_event_times = event_times.size();
     const vector<uint8_t>& states = data.getStates();
     const vector<size_t>& last_observed_times = data.getLastObservedTimes();
     const vector<uint8_t>& censoring_states = data.getCensoringStates();
@@ -82,7 +83,8 @@ vector<uint8_t> observedStateIDsVIMP(const Data& data, const vector<size_t>& res
             censoring_time_id = response_event_time_ids[last_observed_times[i]];
         }
         // the state of a left-truncated trajectory is not observed before it enters (entry ID zero without truncation)
-        const size_t entry_time_id = response_event_time_ids[response_offset];
+        const size_t entry_time_id = observedEntryEventTimeID(event_times, data.getEntryTime(i),
+                                                              response_event_time_ids[response_offset]);
 
         // now move forward in the padded representation until the time of the event is found (if censoring has not occured)
         for (size_t t = entry_time_id; t < num_event_times; ++t) {
@@ -170,7 +172,8 @@ void MultistateForest::grow() {
     // create pointers to construct the trees
     shared_ptr<vector<double>> unique_event_times = make_shared<vector<double>>(this->unique_event_times);
     censoring_times = make_shared<vector<double>>(
-        uniqueCensoringTimesMultistate(this->unique_event_times, data->getTimes(), data->getLastObservedTimes()));
+        uniqueCensoringTimesMultistate(this->unique_event_times, data->getTimes(), data->getLastObservedTimes(),
+                                       data->getMaxResponseLength()));
     event_censoring_time_ids.assign(num_unique_event_times, censoring_times->size());
     size_t censoring_time_id = 0;
     for (size_t t = 0; t < num_unique_event_times; ++t) {
@@ -313,6 +316,8 @@ vector<vector<double>> MultistateForest::computePredictions(bool compute_initial
     for (size_t tree_id = 0; tree_id < ntrees; ++tree_id) {
         multistate_trees[tree_id] = static_cast<MultistateTree*>(trees[tree_id].get());
     }
+    // with left truncation, a leaf curve can be unavailable (NaN) and is then left out of the average at that time
+    const bool left_truncated = data->isLeftTruncated();
 
     #pragma omp parallel for schedule(static) num_threads(this->nworkers)
     for (size_t i = 0; i < num_obs; ++i) {
@@ -322,6 +327,10 @@ vector<vector<double>> MultistateForest::computePredictions(bool compute_initial
         size_t num_oob_trees = 0;   // for keeping track of the number of trees where observation i is OOB
         size_t num_initial_trees = 0;       // trees whose leaf has an initial distribution (all trees without truncation)
         size_t num_oob_initial_trees = 0;   // ditto, restricted to the trees where observation i is OOB
+        vector<size_t> censoring_counts;    // trees with an available curve at each time (left truncation only)
+        if (compute_censoring && left_truncated) {
+            censoring_counts.assign(num_unique_event_times, 0);
+        }
 
         // compute the sum of all predictions for observation i
         for (size_t j = 0; j < ntrees; ++j) {
@@ -362,8 +371,13 @@ vector<vector<double>> MultistateForest::computePredictions(bool compute_initial
                 const vector<double>& tree_censoring = tree->getKMCensoringFull()[leaf_id];
                 for (size_t t = 0; t < num_unique_event_times; ++t) {
                     const size_t source_id = event_censoring_time_ids[t];
-                    oob_censoring[censoring_offset + t] += source_id < tree_censoring.size() ?
-                        tree_censoring[source_id] : 1.0;
+                    const double value = source_id < tree_censoring.size() ? tree_censoring[source_id] : 1.0;
+                    if (!left_truncated) {
+                        oob_censoring[censoring_offset + t] += value;
+                    } else if (!std::isnan(value)) {
+                        oob_censoring[censoring_offset + t] += value;
+                        ++censoring_counts[t];
+                    }
                 }
             }
         }
@@ -396,10 +410,16 @@ vector<vector<double>> MultistateForest::computePredictions(bool compute_initial
             }
         }
 
-        // normalise and save censoring distribution predictions
+        // normalise and save censoring distribution predictions (NaN where no OOB tree has an available curve)
         if (compute_censoring && num_oob_trees > 0) {
             for (size_t t = 0; t < num_unique_event_times; ++t) {
-                oob_censoring[censoring_offset + t] /= num_oob_trees;
+                if (!left_truncated) {
+                    oob_censoring[censoring_offset + t] /= num_oob_trees;
+                } else if (censoring_counts[t] > 0) {
+                    oob_censoring[censoring_offset + t] /= censoring_counts[t];
+                } else {
+                    oob_censoring[censoring_offset + t] = numeric_limits<double>::quiet_NaN();
+                }
             }
         }
     }
@@ -447,6 +467,7 @@ vector<vector<double>> MultistateForest::computePredictions(const Data& new_data
     for (size_t tree_id = 0; tree_id < ntrees; ++tree_id) {
         multistate_trees[tree_id] = static_cast<MultistateTree*>(trees[tree_id].get());
     }
+    const bool left_truncated = data->isLeftTruncated();
 
     #pragma omp parallel for schedule(static) num_threads(this->nworkers)
     for (size_t i = 0; i < num_obs; ++i) {
@@ -454,6 +475,10 @@ vector<vector<double>> MultistateForest::computePredictions(const Data& new_data
         const size_t initial_offset = i * num_states;
         const size_t censoring_offset = i * num_unique_event_times;
         size_t num_initial_trees = 0;   // trees whose leaf has an initial distribution (all trees without truncation)
+        vector<size_t> censoring_counts;    // trees with an available curve at each time (left truncation only)
+        if (compute_censoring && left_truncated) {
+            censoring_counts.assign(num_unique_event_times, 0);
+        }
 
         // aggregate predictions over all trees for observation i
         for (size_t j = 0; j < ntrees; ++j) {
@@ -478,8 +503,13 @@ vector<vector<double>> MultistateForest::computePredictions(const Data& new_data
                 const vector<double>& tree_censoring = tree->getKMCensoringFull()[leaf_id];
                 for (size_t t = 0; t < num_unique_event_times; ++t) {
                     const size_t source_id = event_censoring_time_ids[t];
-                    censoring[censoring_offset + t] += source_id < tree_censoring.size() ?
-                        tree_censoring[source_id] : 1.0;
+                    const double value = source_id < tree_censoring.size() ? tree_censoring[source_id] : 1.0;
+                    if (!left_truncated) {
+                        censoring[censoring_offset + t] += value;
+                    } else if (!std::isnan(value)) {
+                        censoring[censoring_offset + t] += value;
+                        ++censoring_counts[t];
+                    }
                 }
             }
         }
@@ -500,10 +530,16 @@ vector<vector<double>> MultistateForest::computePredictions(const Data& new_data
             }
         }
 
-        // normalise and save predictions for censoring distributions
+        // normalise and save predictions for censoring distributions (NaN where no tree has an available curve)
         if (compute_censoring) {
             for (size_t t = 0; t < num_unique_event_times; ++t) {
-                censoring[censoring_offset + t] /= ntrees;
+                if (!left_truncated) {
+                    censoring[censoring_offset + t] /= ntrees;
+                } else if (censoring_counts[t] > 0) {
+                    censoring[censoring_offset + t] /= censoring_counts[t];
+                } else {
+                    censoring[censoring_offset + t] = numeric_limits<double>::quiet_NaN();
+                }
             }
         }
     }
@@ -574,6 +610,10 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
     vector<vector<double>> average_na_workspaces(num_error_workers, vector<double>(prediction_size, 0));
     vector<vector<double>> average_initial_workspaces(num_error_workers, vector<double>(num_states, 0));
     vector<vector<double>> average_censoring_workspaces(num_error_workers, vector<double>(num_censoring_times, 0));
+    // with left truncation, a leaf curve can be unavailable (NaN) and is then left out of the average at that time
+    const bool left_truncated = data->isLeftTruncated();
+    vector<vector<size_t>> censoring_count_workspaces(num_error_workers,
+        vector<size_t>(left_truncated ? num_censoring_times : 0, 0));
     vector<vector<double>> previous_workspaces(num_error_workers, vector<double>(num_states, 0));
     vector<vector<double>> current_workspaces(num_error_workers, vector<double>(num_states, 0));
 
@@ -583,6 +623,7 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
         vector<double>& average_na = average_na_workspaces[worker_id];
         vector<double>& average_initial = average_initial_workspaces[worker_id];
         vector<double>& average_censoring = average_censoring_workspaces[worker_id];
+        vector<size_t>& censoring_counts = censoring_count_workspaces[worker_id];
         vector<double>& previous = previous_workspaces[worker_id];
         vector<double>& current = current_workspaces[worker_id];
 
@@ -591,6 +632,7 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
             fill(average_na.begin(), average_na.end(), 0);
             fill(average_initial.begin(), average_initial.end(), 0);
             fill(average_censoring.begin(), average_censoring.end(), 0);
+            fill(censoring_counts.begin(), censoring_counts.end(), 0);
             size_t contributing_trees = 0;
             size_t contributing_initial_trees = 0;   // contributing trees whose leaf has an initial distribution
 
@@ -616,13 +658,31 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
                         average_initial[state] += tree_initial[state];
                     }
                 }
-                for (size_t t = 0; t < num_censoring_times; ++t) {
-                    average_censoring[t] += tree_censoring[t];
+                if (!left_truncated) {
+                    for (size_t t = 0; t < num_censoring_times; ++t) {
+                        average_censoring[t] += tree_censoring[t];
+                    }
+                } else {
+                    for (size_t t = 0; t < num_censoring_times; ++t) {
+                        if (!std::isnan(tree_censoring[t])) {
+                            average_censoring[t] += tree_censoring[t];
+                            ++censoring_counts[t];
+                        }
+                    }
                 }
             }
 
             if (contributing_trees == 0) {
                 continue;   // preserve the existing all-zero result for an observation with no OOB trees
+            }
+            /*
+              without truncation every leaf has an initial distribution. With left truncation, an observation whose OOB
+              trees all lack one is treated like an observation without OOB trees in the training errors. (Such trees
+              have no estimation entries at time zero and therefore no curves either, so the weights would be zero
+              anyway; skipping the observation also avoids computing undefined occupation probabilities.)
+            */
+            if (!new_data_provided && contributing_initial_trees == 0) {
+                continue;
             }
             for (double& value : average_na) {
                 value /= contributing_trees;
@@ -638,7 +698,13 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
 
             const size_t censoring_offset = i * num_censoring_times;
             for (size_t t = 0; t < num_censoring_times; ++t) {
-                censoring[censoring_offset + t] = average_censoring[t] / contributing_trees;
+                if (!left_truncated) {
+                    censoring[censoring_offset + t] = average_censoring[t] / contributing_trees;
+                } else {
+                    // unavailable at this time in every contributing tree: NaN gives zero weights
+                    censoring[censoring_offset + t] = censoring_counts[t] > 0 ?
+                        average_censoring[t] / censoring_counts[t] : numeric_limits<double>::quiet_NaN();
+                }
             }
 
             // occupation at zero is the averaged initial distribution
@@ -683,6 +749,8 @@ void MultistateForest::clearVIMPCache() {
     vimp_observed_states.clear();
     vimp_uncensored.clear();
     vimp_first_endpoint_event_ids.clear();
+    vimp_entry_event_ids.clear();
+    vimp_tree_scorable.clear();
     vimp_oob_indices.clear();
     vimp_oob_leaf_ids.clear();
     vimp_tree_uses_feature.clear();
@@ -716,7 +784,7 @@ void MultistateForest::prepareVIMPCache() {
       Use the same complete grid as the ordinary multi-state error. In particular, time zero measures changes in predicted
       initial distributions and the trapezoidal integration range is now identical for ordinary error and VIMP.
     */
-    vimp_observed_states = observedStateIDsVIMP(*data, response_event_time_ids, num_vimp_times);
+    vimp_observed_states = observedStateIDsVIMP(*data, response_event_time_ids, vimp_event_times);
 
     // vimp_uncensored[obs] is one when the final state was observed and zero when censoring occurred
     const vector<uint8_t>& censoring_states = data->getCensoringStates();
@@ -744,18 +812,30 @@ void MultistateForest::prepareVIMPCache() {
     // recall that pure censoring times are not included in the unique event times for multi-states
     const vector<double>& times = data->getTimes();
     vector<size_t> endpoint_censoring_ids(num_obs, no_censoring_id);
+    vector<unsigned char> endpoint_witnessed(num_obs, 1);
     vimp_first_endpoint_event_ids.resize(num_obs);
+    vimp_entry_event_ids.resize(num_obs);
     for (size_t obs = 0; obs < num_obs; ++obs) {
         double endpoint = times[data->getLastObservedTimes()[obs]];
+        double entry_time = data->getEntryTime(obs);
         // determine the id of the endpoint
         vimp_first_endpoint_event_ids[obs] = static_cast<size_t>(distance(vimp_event_times.begin(), lower_bound(vimp_event_times.begin(), vimp_event_times.end(), endpoint)));
+        // the state is not observed before entry (left truncation), so scoring starts at the first time at or after entry
+        vimp_entry_event_ids[obs] = observedEntryEventTimeID(vimp_event_times, entry_time,
+                                                             response_event_time_ids[obs * data->getMaxResponseLength()]);
+        // an absorption before entry (an observation entering after time zero in an absorbing state) gets no weight
+        endpoint_witnessed[obs] = endpoint > entry_time || endpoint == 0;
         // now determine where in the censoring time grid the endpoint belongs
         // (recall that this grid is fixed for all trees, so it only needs to be computed once)
         auto it = lower_bound(censoring_times.begin(), censoring_times.end(), endpoint);
         if (it != censoring_times.begin()) {
             endpoint_censoring_ids[obs] = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
+        } else if (!censoring_times.empty() && censoring_times[0] <= endpoint) {
+            endpoint_censoring_ids[obs] = 0;    // absorption at time zero uses the curve at time zero
         }
     }
+    const bool left_truncated = data->isLeftTruncated();
+    vimp_tree_scorable.assign(ntrees, 1);
 
     const size_t no_leaf_cache_id = numeric_limits<size_t>::max();
     vector<string> cache_errors(ntrees);
@@ -827,11 +907,25 @@ void MultistateForest::prepareVIMPCache() {
         endpoint_ipcw.resize(tree_oob.size(), 0);
         for (size_t row = 0; row < tree_oob.size(); ++row) {
             size_t obs_id = tree_oob[row];
+            if (!endpoint_witnessed[obs_id]) {
+                continue;
+            }
             size_t censoring_id = endpoint_censoring_ids[obs_id];
             double censoring = censoring_id == no_censoring_id ?
                 1.0 : censoring_cache[leaf_ids[row]][censoring_id];
             if (censoring > 0) {
                 endpoint_ipcw[row] = 1.0 / (static_cast<double>(tree_oob.size()) * censoring);
+            }
+        }
+
+        /*
+          with left truncation, a tree whose estimation sample has no entry at time zero has neither observation
+          probabilities nor (unless supplied) initial distributions in its leaves, so it cannot score and is left out
+        */
+        if (left_truncated && !leaf_ids.empty()) {
+            const size_t leaf_id = leaf_ids[0];
+            if (std::isnan(censoring_cache[leaf_id][0]) || std::isnan(tree_init[leaf_id][0])) {
+                vimp_tree_scorable[j] = 0;
             }
         }
       } catch (const std::exception& error) {
@@ -865,7 +959,7 @@ void MultistateForest::prepareVIMPBaseline(const string& error_type, const vecto
     #pragma omp parallel for schedule(dynamic) num_threads(this->nworkers)
     for (size_t j = 0; j < ntrees; ++j) {
       try {
-        if (vimp_oob_indices[j].empty()) {
+        if (vimp_oob_indices[j].empty() || !vimp_tree_scorable[j]) {
             continue;
         }
         // state contributions are consumed together during integration, so keep one accumulated value per time
@@ -880,7 +974,8 @@ void MultistateForest::prepareVIMPBaseline(const string& error_type, const vecto
             const vector<double>& event_ipcw = vimp_leaf_event_ipcw[j][cache_id];
             size_t first_endpoint_event = vimp_first_endpoint_event_ids[obs_id];
 
-            for (size_t t = 0; t < num_vimp_times; ++t) {
+            // the state is not observed (and has no weight) before the entry time
+            for (size_t t = vimp_entry_event_ids[obs_id]; t < num_vimp_times; ++t) {
                 // if t is before the endpoint, the IPCW weight is in the vimp_leaf_event_ipcw vector,
                 // otherwise in the vimp_oob_endpoint_ipcw vector
                 double ipcw = t < first_endpoint_event ? event_ipcw[t] :
@@ -999,7 +1094,8 @@ double MultistateForest::computeVIMPForLeafAssignments(size_t tree_id, const vec
         const size_t original_cache_id = leaf_cache_ids[original_leaf_ids[row]];
         const size_t prediction_cache_id = leaf_cache_ids[prediction_leaf_ids[row]];
 
-        for (size_t t = 0; t < num_score_event_times; ++t) {
+        // the state is not observed (and has no weight) before the entry time
+        for (size_t t = vimp_entry_event_ids[obs_id]; t < num_score_event_times; ++t) {
             /*
               if we are below the endpoint, use the IPCW value from before the event, otherwise, if the
               observation is uncensored, use the endpoint IPCW value, and if the event is censored, the 
@@ -1041,10 +1137,20 @@ double MultistateForest::computeVIMPForLeafAssignments(size_t tree_id, const vec
 
 // computes VIMP for multi-state forests using permutation of the feature values across OOB observations
 double MultistateForest::computeVIMPPermute(size_t feature, int feature_seed, const string& error_type, const vector<double>& state_weights) {
+    vector<double> tree_vimp;
+    vector<unsigned char> tree_valid;
+    computeVIMPTreesPermute(feature, feature_seed, error_type, state_weights, tree_vimp, tree_valid);
+    return aggregateTreeVIMP(tree_vimp, tree_valid);
+}
+
+// the VIMP contribution of every tree and whether the tree can score (has OOB observations and leaf curves)
+void MultistateForest::computeVIMPTreesPermute(size_t feature, int feature_seed, const string& error_type,
+                                               const vector<double>& state_weights, vector<double>& tree_vimp,
+                                               vector<unsigned char>& tree_valid) {
     prepareVIMPComputation(feature, error_type, state_weights);
 
-    vector<double> tree_vimp(ntrees, 0);
-    vector<unsigned char> tree_valid(ntrees, 0);
+    tree_vimp.assign(ntrees, 0);
+    tree_valid.assign(ntrees, 0);
     vector<string> tree_errors(ntrees);
 
     #pragma omp parallel num_threads(this->nworkers)
@@ -1060,7 +1166,7 @@ double MultistateForest::computeVIMPPermute(size_t feature, int feature_seed, co
             MultistateTree* tree = static_cast<MultistateTree*>(trees[i].get());
             const vector<size_t>& tree_oob_indices = vimp_oob_indices[i];
             const size_t num_oob_obs = tree_oob_indices.size();
-            if (num_oob_obs == 0) continue;
+            if (num_oob_obs == 0 || !vimp_tree_scorable[i]) continue;
             tree_valid[i] = 1;
             // if the feature is never split upon, the VIMP contribution is zero, 
             // and the tree can be safely skipped
@@ -1102,29 +1208,24 @@ double MultistateForest::computeVIMPPermute(size_t feature, int feature_seed, co
             throw runtime_error(error);
         }
     }
-
-    // aggregate VIMP over the whole forest
-    double total_vimp = 0;
-    size_t valid_trees = 0;
-    for (size_t i = 0; i < ntrees; ++i) {
-        if (tree_valid[i]) {
-            total_vimp += tree_vimp[i];
-            ++valid_trees;
-        }
-    }
-    if (valid_trees == 0) {
-        throw runtime_error("Cannot compute VIMP without OOB observations");
-    }
-    return total_vimp / static_cast<double>(valid_trees);
 }
 
 // computes VIMP for multi-state forests using random daughter assignment when the feature of interest
 // is encountered across OOB observations
 double MultistateForest::computeVIMPRandom(size_t feature, int feature_seed, const string& error_type, const vector<double>& state_weights) {
+    vector<double> tree_vimp;
+    vector<unsigned char> tree_valid;
+    computeVIMPTreesRandom(feature, feature_seed, error_type, state_weights, tree_vimp, tree_valid);
+    return aggregateTreeVIMP(tree_vimp, tree_valid);
+}
+
+void MultistateForest::computeVIMPTreesRandom(size_t feature, int feature_seed, const string& error_type,
+                                              const vector<double>& state_weights, vector<double>& tree_vimp,
+                                              vector<unsigned char>& tree_valid) {
     prepareVIMPComputation(feature, error_type, state_weights);
 
-    vector<double> tree_vimp(ntrees, 0);
-    vector<unsigned char> tree_valid(ntrees, 0);
+    tree_vimp.assign(ntrees, 0);
+    tree_valid.assign(ntrees, 0);
     vector<string> tree_errors(ntrees);
 
     #pragma omp parallel num_threads(this->nworkers)
@@ -1139,7 +1240,7 @@ double MultistateForest::computeVIMPRandom(size_t feature, int feature_seed, con
             MultistateTree* tree = static_cast<MultistateTree*>(trees[i].get());
             const vector<size_t>& tree_oob = vimp_oob_indices[i];
             const size_t num_oob_obs = tree_oob.size();
-            if (num_oob_obs == 0) {
+            if (num_oob_obs == 0 || !vimp_tree_scorable[i]) {
                 continue;
             }
             tree_valid[i] = 1;
@@ -1176,8 +1277,10 @@ double MultistateForest::computeVIMPRandom(size_t feature, int feature_seed, con
             throw runtime_error(error);
         }
     }
+}
 
-    // aggregate VIMP over the whole forest
+// aggregates VIMP over the whole forest: the average contribution of the trees which can score
+double MultistateForest::aggregateTreeVIMP(const vector<double>& tree_vimp, const vector<unsigned char>& tree_valid) const {
     double total_vimp = 0;
     size_t valid_trees = 0;
     for (size_t i = 0; i < ntrees; ++i) {

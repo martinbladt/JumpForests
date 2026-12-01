@@ -96,6 +96,8 @@ public:
   }
   void computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index);
   void computeCensoringKMLazy();
+  // the observation-probability curve of an estimation sample on the censoring grid (see the definition)
+  vector<double> observationProbabilityCurve(const vector<size_t>& indices, bool& has_zero_entries) const;
   void releasePredictionNodeIDs() {
     // forest predictions route observations directly, so retaining one node ID per observation and tree is unnecessary
     vector<size_t>().swap(prediction_node_IDs);
@@ -111,8 +113,13 @@ private:
   bool save_predictions;                                // should predictions (including KM estimators for censoring) be saved during fitting?
   vector<vector<double>> na;                            // the Nelson--Aalen estimator in each terminal node with jumps at the unique_event_times,
                                                         // each vector being a flattened array of length num_states^2
-  vector<vector<double>> KM_censoring;                  // the Kaplan-Meier estimate at the unique_event_times for the censoring distribution 
-  vector<vector<double>> KM_censoring_full;             // the Kaplan-Meier estimate at the censoring_times for the censoring distribution
+  /*
+    The two curves below hold the estimated probability of being under observation, H(t) = P(L <= t < R), in each leaf:
+    the Kaplan-Meier estimate of the censoring survival function when no trajectory enters after time zero, and the
+    product-limit construction H(t) = Y(t+) / (n S(t)) for left-truncated data (see observationProbabilityCurve)
+  */
+  vector<vector<double>> KM_censoring;                  // the curve at the unique_event_times
+  vector<vector<double>> KM_censoring_full;             // the curve at the censoring_times
   vector<vector<double>> init_dist;                     // estimated initial distribution in each node (NaN if unavailable)
   vector<uint8_t> init_sources;                         // source of the initial distribution in each node
   shared_ptr<const vector<double>> supplied_initial_distribution;   // known initial distribution used in every leaf, if supplied
@@ -154,6 +161,15 @@ private:
   */
   vector<vector<double>> inherited_estimation_init;
   vector<vector<double>> inherited_split_init;
+
+  /*
+    left-truncated data only: the observation-probability curve of the nearest ancestor whose estimation sample has
+    entries at time zero, for each node whose own estimation sample has none (nullptr otherwise, or without such an
+    ancestor). Aligned with node_obs while growing; kept for the leaves until the lazy censoring computation if the
+    curves are not computed during growing
+  */
+  vector<shared_ptr<const vector<double>>> inherited_observation_curves;
+  bool hasZeroEntry(const vector<size_t>& indices) const;        // does the sample contain an entry at time zero?
 
   enum class MultistateSplitRule : uint8_t {
     LogRank,
@@ -213,6 +229,9 @@ private:
     vector<double>().swap(parent_occupation_probs);
     vector<vector<double>>().swap(inherited_estimation_init);
     vector<vector<double>>().swap(inherited_split_init);
+    if (save_predictions) {
+      vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
+    }
     response_data.reset();
     vector<vector<size_t>>().swap(jump_event_time_ids);
     response_event_time_ids.reset();
@@ -238,11 +257,22 @@ private:
 };
 
 vector<double> uniqueEventTimesMultistate(const vector<double>& times, const vector<uint8_t>& states, size_t max_response_length);
-vector<double> uniqueCensoringTimesMultistate(const vector<double>& unique_event_times, const vector<double>& times, const vector<size_t>& last_observed_times);
+vector<double> uniqueCensoringTimesMultistate(const vector<double>& unique_event_times, const vector<double>& times,
+                                              const vector<size_t>& last_observed_times, size_t max_response_length = 0);
 vector<size_t> computeResponseEventTimeIDsMultistate(const vector<double>& unique_event_times, const vector<double>& times,
                                                      const vector<uint8_t>& states, uint8_t max_response_length);
+size_t observedEntryEventTimeID(const vector<double>& unique_event_times, double entry_time, size_t response_entry_id);
 vector<bool> computeStateIndicatorsMultistate(const Data& data, const vector<size_t>& response_event_time_ids,
-                                              size_t num_unique_event_times);
+                                              const vector<double>& unique_event_times);
+
+// the observation-probability curve of a sample (indices may repeat) on the censoring grid; the two lookups are optional
+vector<double> observationProbabilityCurve(const Data& data, const vector<double>& censoring_times,
+                                           const vector<size_t>& indices, const vector<size_t>* censoring_endpoint_ids,
+                                           const vector<size_t>* censoring_entry_ids, bool& has_zero_entries);
+
+// inverse probability of observation weights for multi-state scores (one row of event-time weights per observation)
+vector<double> computeIPCWMultistate(const Data& data, const vector<double>& unique_event_times,
+                                     const vector<double>& observation_probabilities, const vector<double>& censoring_times);
 
 // error computations for multi-states
 vector<double> computeKLScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,

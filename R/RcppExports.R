@@ -105,6 +105,22 @@ testHonestTreePartition <- function(num_obs, seed) {
     .Call(`_JumpForests_testHonestTreePartition`, num_obs, seed)
 }
 
+testObservationProbabilityCurve <- function(jump_data, max_response_length, num_states, df_features, feature_indices, categorical, unique, indices, num_event_times) {
+    .Call(`_JumpForests_testObservationProbabilityCurve`, jump_data, max_response_length, num_states, df_features, feature_indices, categorical, unique, indices, num_event_times)
+}
+
+testForestObservationCurves <- function(JFForest) {
+    .Call(`_JumpForests_testForestObservationCurves`, JFForest)
+}
+
+testForestVIMPTrees <- function(JFForest, feature_name, feature_seed, method, loss) {
+    .Call(`_JumpForests_testForestVIMPTrees`, JFForest, feature_name, feature_seed, method, loss)
+}
+
+testForestVIMPBaseline <- function(JFForest, loss) {
+    .Call(`_JumpForests_testForestVIMPBaseline`, JFForest, loss)
+}
+
 test_omp <- function() {
     invisible(.Call(`_JumpForests_test_omp`))
 }

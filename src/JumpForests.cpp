@@ -180,13 +180,48 @@ void saveEntryMetadata(List& result, const Data& data, const shared_ptr<const ve
 }
 
 /*
-  The inverse probability of censoring weights used by the multi-state errors (and VIMP) assume that every trajectory
-  is under observation from time zero. How to weight left-truncated trajectories has not been settled yet, so these
-  computations are refused for left-truncated data rather than returning silently biased values
+  The multi-state errors (and VIMP) weight every observation by the inverse of its estimated probability of being
+  observed. With left truncation, the probability of being under observation, P(L <= t < R | x), is estimated through
+  the product-limit estimator of the absorption time, which starts at time zero and therefore needs training
+  trajectories entering at time zero (without truncation every trajectory does)
 */
-void ensureNoLeftTruncationForErrors(const Data& data, const string& what) {
-  if (data.isLeftTruncated()) {
-    throw runtime_error(what + " are not yet available for left-truncated data (trajectories entering after time zero)");
+bool observationProbabilitiesEstimable(const Data& data) {
+  return !data.isLeftTruncated() || data.getNumberOfZeroEntries() > 0;
+}
+
+void ensureObservationProbabilitiesEstimable(const Data& data, const string& what) {
+  if (!observationProbabilitiesEstimable(data)) {
+    throw runtime_error(what + " for left-truncated data need training trajectories entering at time zero, since the "
+                        "probability of being under observation cannot be estimated otherwise");
+  }
+}
+
+/*
+  whether a tree's leaves have observation-probability curves. They all have one, or none of them has: with left
+  truncation, a tree whose estimation sample (the holdout sample of an honest tree) has no entry at time zero has none
+*/
+bool observationCurvesAvailable(const MultistateTree& tree) {
+  for (const vector<double>& curve : tree.getKMCensoringFull()) {
+    if (!curve.empty()) {
+      return !std::isnan(curve[0]);
+    }
+  }
+  return false;
+}
+
+bool observationCurvesAvailable(const MultistateForest& forest) {
+  for (const unique_ptr<Tree>& tree : forest.getTrees()) {
+    if (observationCurvesAvailable(*static_cast<const MultistateTree*>(tree.get()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ensureObservationCurvesAvailable(bool available, const string& what) {
+  if (!available) {
+    throw runtime_error(what + " are unavailable: no estimation sample of the tree(s) contains a trajectory entering at "
+                        "time zero, so the probability of being under observation cannot be estimated");
   }
 }
 
@@ -504,7 +539,8 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
   }
   vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(unique_event_times, data->getTimes(), data->getStates(), data->getMaxResponseLength());
   shared_ptr<const vector<double>> supplied_initial = suppliedInitialDistribution(initial_distribution, data->getNumberOfStates());
-  vector<double> censoring_times = uniqueCensoringTimesMultistate(unique_event_times, data->getTimes(), data->getLastObservedTimes());
+  vector<double> censoring_times = uniqueCensoringTimesMultistate(unique_event_times, data->getTimes(), data->getLastObservedTimes(),
+                                                                  data->getMaxResponseLength());
 
   // create and grow the multi-state tree
   shared_ptr<vector<double>> unique_event_times_ptr = make_shared<vector<double>>(unique_event_times);
@@ -558,8 +594,8 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
 
   MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
 
-  // compute and save error estimate (not yet available for left-truncated data, see ensureNoLeftTruncationForErrors)
-  if (!data->isLeftTruncated()) {
+  // compute and save error estimate (unavailable for left-truncated data without entries at time zero)
+  if (observationProbabilitiesEstimable(*data) && observationCurvesAvailable(*tree_raw)) {
     vector<double> censoring_indicators(data->getNumberOfObs(), 0);
     const vector<uint8_t> censoring_states = data->getCensoringStates();
     for (size_t i = 0; i < data->getNumberOfObs(); ++i) {
@@ -986,11 +1022,11 @@ void JFCppTreeErrorMultistate(List& JFTree, const vector<double>& times, const v
   MultistateTree* tree = ((XPtr<MultistateTree>) JFTree["Tree"]).get();
   vector<vector<double>> error_predictions = tree->computeErrorPredictions();
 
-  // first compute the IPCW weights directly from the leaf-level censoring predictions
-  vector<double> IPCW_weights = computeIPCWCpp(times, ind, unique_event_times, response_event_time_ids, error_predictions[1], {}, last_observed_time_ids, tree->getCensoringTimes());
+  // first compute the inverse probability of observation weights directly from the leaf-level curves
+  vector<double> IPCW_weights = computeIPCWMultistate(*tree->getData(), unique_event_times, error_predictions[1], tree->getCensoringTimes());
 
   // compute the status of whether each observation is in each state at the given event times
-  vector<bool> states_ind = computeStateIndicatorsMultistate(*tree->getData(), response_event_time_ids, unique_event_times.size());
+  vector<bool> states_ind = computeStateIndicatorsMultistate(*tree->getData(), response_event_time_ids, unique_event_times);
 
   // compute the integrated Brier score (IBS) and the normalised IBS
   vector<double> brier = computeBrierScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], brier_state_weights);
@@ -1133,7 +1169,8 @@ List JFCppTreeErrorMultistate(const List& JFTree, uint8_t max_response_length, u
 
   // convert the new data to a suitable C++ Data object
   Data new_data = Data(jump_data, max_response_length, num_states, df_features, feature_indices_cpp, categorical_cpp, unique_cpp);
-  ensureNoLeftTruncationForErrors(new_data, "Prediction errors");
+  ensureObservationProbabilitiesEstimable(*tree->getData(), "Prediction errors");
+  ensureObservationCurvesAvailable(observationCurvesAvailable(*tree), "Prediction errors");
 
   // Score on the fitted tree's event-time grid, including any thinning used at fit time.
   const vector<double>& unique_event_times = tree->getEventTimes();
@@ -1145,20 +1182,11 @@ List JFCppTreeErrorMultistate(const List& JFTree, uint8_t max_response_length, u
   // compute only the occupation probabilities and censoring predictions needed by the two scores
   vector<vector<double>> error_predictions = tree->computeErrorPredictions(new_data);
   ensureFiniteOccupationProbabilities(error_predictions[0]);
-  vector<double> censoring_indicators(new_data.getNumberOfObs(), 0);
-  const vector<uint8_t> censoring_states = new_data.getCensoringStates();
-  for (size_t i = 0; i < new_data.getNumberOfObs(); ++i) {
-    if (censoring_states[i] == 0) {
-      censoring_indicators[i] = 1;    // censoring_state is 0 if and only if censoring has not occured
-    }
-  }
   // compute state indicators
-  vector<bool> states_ind = computeStateIndicatorsMultistate(new_data, response_event_time_ids,
-    unique_event_times.size());
+  vector<bool> states_ind = computeStateIndicatorsMultistate(new_data, response_event_time_ids, unique_event_times);
 
-  // now ready to compute Brier score error, starting with the IPCW weights
-  vector<double> IPCW_weights = computeIPCWCpp(new_data.getTimes(), censoring_indicators, unique_event_times, response_event_time_ids,
-                                               error_predictions[1], {}, new_data.getLastObservedTimes(), tree->getCensoringTimes());
+  // now ready to compute Brier score error, starting with the inverse probability of observation weights
+  vector<double> IPCW_weights = computeIPCWMultistate(new_data, unique_event_times, error_predictions[1], tree->getCensoringTimes());
 
   // compute IBS and normalised IBS
   vector<double> brier = computeBrierScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], score_weights.brier);
@@ -1428,8 +1456,8 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
     Rcout << "Computing forest predictions" << endl;
     JFCppForestPredict(result);
 
-    // OOB errors are not yet available for left-truncated data (see ensureNoLeftTruncationForErrors)
-    if (!data->isLeftTruncated()) {
+    // OOB errors are unavailable for left-truncated data without entries at time zero
+    if (observationProbabilitiesEstimable(*data) && observationCurvesAvailable(*forest)) {
       vector<double> censoring_indicators(data->getNumberOfObs(), 0);
       const vector<uint8_t>& censoring_states = data->getCensoringStates();
       for (size_t i = 0; i < data->getNumberOfObs(); ++i) {
@@ -1989,9 +2017,9 @@ void JFCppForestErrorMultistate(List& JFForest, const vector<double>& times, con
     Use the full censoring grid so G(T-) can include pure censoring times which are absent from the event grid. This is
     also the path used by single multi-state trees and VIMP, keeping all three error workflows coherent.
   */
-  vector<double> IPCW_weights = computeIPCWCpp(times, ind, unique_event_times, response_event_time_ids, error_predictions[1], {}, 
-                                               last_observed_time_ids, forest->getCensoringTimes());
-  vector<bool> states_ind = computeStateIndicatorsMultistate(*forest->getData(), response_event_time_ids, unique_event_times.size());
+  vector<double> IPCW_weights = computeIPCWMultistate(*forest->getData(), unique_event_times, error_predictions[1],
+                                                      forest->getCensoringTimes());
+  vector<bool> states_ind = computeStateIndicatorsMultistate(*forest->getData(), response_event_time_ids, unique_event_times);
 
   vector<double> brier = computeBrierScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], brier_state_weights);
   pair<double, double> ibs = computeIntegratedScore(brier, unique_event_times, true);
@@ -2015,10 +2043,11 @@ void JFCppForestErrorMultistate(List& JFForest, const vector<double>& times, con
 // [[Rcpp::export]]
 List JFCppForestErrorMultistateExternal(List& JFForest, NumericVector state_weights) {
   MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
-  ensureNoLeftTruncationForErrors(*forest->getData(), "OOB prediction errors");
+  ensureObservationProbabilitiesEstimable(*forest->getData(), "OOB prediction errors");
   if (!forest->predictionsSaved()) {
     forest->computePredictionsCensoring();
   }
+  ensureObservationCurvesAvailable(observationCurvesAvailable(*forest), "OOB prediction errors");
 
   shared_ptr<Data> data = forest->getData();
   const vector<double>& unique_event_times = forest->getEventTimes();
@@ -2170,7 +2199,8 @@ List JFCppForestErrorMultistate(const List& JFForest, uint8_t max_response_lengt
   vector<size_t> unique_cpp = as<vector<size_t>>(unique);
   Data new_data(jump_data, max_response_length, num_states, df_features, feature_indices_cpp,
                 categorical_cpp, unique_cpp);
-  ensureNoLeftTruncationForErrors(new_data, "Prediction errors");
+  ensureObservationProbabilitiesEstimable(*forest->getData(), "Prediction errors");
+  ensureObservationCurvesAvailable(observationCurvesAvailable(*forest), "Prediction errors");
 
   const vector<double>& unique_event_times = forest->getEventTimes();
   vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(
@@ -2183,17 +2213,8 @@ List JFCppForestErrorMultistate(const List& JFForest, uint8_t max_response_lengt
   */
   vector<vector<double>> error_predictions = forest->computeErrorPredictions(new_data);
   ensureFiniteOccupationProbabilities(error_predictions[0]);
-  vector<double> censoring_indicators(new_data.getNumberOfObs(), 0);
-  const vector<uint8_t>& censoring_states = new_data.getCensoringStates();
-  for (size_t i = 0; i < new_data.getNumberOfObs(); ++i) {
-    if (censoring_states[i] == 0) {
-      censoring_indicators[i] = 1;
-    }
-  }
-
-  vector<bool> states_ind = computeStateIndicatorsMultistate(new_data, response_event_time_ids, unique_event_times.size());
-  vector<double> IPCW_weights = computeIPCWCpp(new_data.getTimes(), censoring_indicators, unique_event_times, response_event_time_ids,
-                                               error_predictions[1], {}, new_data.getLastObservedTimes(), forest->getCensoringTimes());
+  vector<bool> states_ind = computeStateIndicatorsMultistate(new_data, response_event_time_ids, unique_event_times);
+  vector<double> IPCW_weights = computeIPCWMultistate(new_data, unique_event_times, error_predictions[1], forest->getCensoringTimes());
 
   vector<double> brier = computeBrierScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], score_weights.brier);
   pair<double, double> ibs = computeIntegratedScore(brier, unique_event_times, true);
@@ -2289,7 +2310,11 @@ double JFCppForestVIMPFeature(const List& JFForest, CharacterVector feature_name
   }
   if (type == "Multi-state") {
     MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
-    ensureNoLeftTruncationForErrors(*forest->getData(), "Variable importance measures");
+    ensureObservationProbabilitiesEstimable(*forest->getData(), "Variable importance measures");
+    if (!forest->predictionsSaved()) {
+      forest->computePredictionsCensoring();
+    }
+    ensureObservationCurvesAvailable(observationCurvesAvailable(*forest), "Variable importance measures");
     size_t feature = forest->getData()->getFeatureID(feature_name_cpp);
     if (loss_cpp == "default") {
       loss_cpp = "brier";
@@ -2529,6 +2554,128 @@ IntegerVector testHonestTreePartition(size_t num_obs, unsigned int seed) {
     holdout[i] = static_cast<int>(partition.second[i] + 1);
   }
   return holdout;
+}
+
+/*
+  tests only: the observation-probability curve (the leaf curve used by the multi-state error weights) of the sample
+  given by the one-based indices, which may repeat, on the censoring grid of a standalone tree fitted to the data
+*/
+// [[Rcpp::export]]
+List testObservationProbabilityCurve(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features,
+                                     NumericVector feature_indices, LogicalVector categorical, NumericVector unique,
+                                     IntegerVector indices, size_t num_event_times) {
+  vector<size_t> feature_indices_cpp = as<vector<size_t>>(feature_indices);
+  vector<bool> categorical_cpp = as<vector<bool>>(categorical);
+  vector<size_t> unique_cpp = as<vector<size_t>>(unique);
+  Data data(jump_data, max_response_length, num_states, df_features, feature_indices_cpp, categorical_cpp, unique_cpp);
+
+  vector<double> unique_event_times = uniqueEventTimesMultistate(data.getTimes(), data.getStates(), data.getMaxResponseLength());
+  if (num_event_times > 0) {
+    unique_event_times = thinUniqueEventTimes(unique_event_times, num_event_times);
+  }
+  vector<double> censoring_times = uniqueCensoringTimesMultistate(unique_event_times, data.getTimes(), data.getLastObservedTimes(),
+                                                                  data.getMaxResponseLength());
+  vector<size_t> indices_cpp(indices.size());
+  for (R_xlen_t i = 0; i < indices.size(); ++i) {
+    if (indices[i] < 1 || static_cast<size_t>(indices[i]) > data.getNumberOfObs()) {
+      throw runtime_error("Index out of range");
+    }
+    indices_cpp[i] = static_cast<size_t>(indices[i] - 1);
+  }
+  bool has_zero_entries = false;
+  vector<double> curve = observationProbabilityCurve(data, censoring_times, indices_cpp, nullptr, nullptr, has_zero_entries);
+  return List::create(
+    Named("censoring.times") = censoring_times,
+    Named("curve") = curve,
+    Named("has.zero.entries") = has_zero_entries
+  );
+}
+
+/*
+  tests only: for every training observation and tree of a multi-state forest, the leaf curve (on the censoring grid)
+  used by the error weights, whether the observation is OOB and whether the leaf has an initial distribution
+*/
+// [[Rcpp::export]]
+List testForestObservationCurves(const List& JFForest) {
+  MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+  if (!forest->predictionsSaved()) {
+    forest->computePredictionsCensoring();
+  }
+  const size_t num_obs = forest->getData()->getNumberOfObs();
+  const vector<unique_ptr<Tree>>& trees = forest->getTrees();
+  const size_t num_trees = trees.size();
+  const size_t num_censoring_times = forest->getCensoringTimes().size();
+  const vector<vector<bool>>& oob = forest->getOOBIndices();
+  NumericVector curves(num_obs * num_trees * num_censoring_times);
+  LogicalMatrix is_oob(num_obs, num_trees);
+  LogicalMatrix init_available(num_obs, num_trees);
+  for (size_t j = 0; j < num_trees; ++j) {
+    MultistateTree* tree = static_cast<MultistateTree*>(trees[j].get());
+    for (size_t i = 0; i < num_obs; ++i) {
+      const size_t leaf_id = tree->predictionLeafID(i);
+      const vector<double>& curve = tree->getKMCensoringFull()[leaf_id];
+      for (size_t t = 0; t < num_censoring_times; ++t) {
+        curves[i + num_obs * (j + num_trees * t)] = curve[t];   // column-major array [obs, tree, time]
+      }
+      is_oob(i, j) = oob[j][i];
+      init_available(i, j) = !std::isnan(tree->getInitDist()[leaf_id][0]);
+    }
+  }
+  curves.attr("dim") = IntegerVector::create(num_obs, num_trees, num_censoring_times);
+
+  // the leaf occupation probabilities of every observation and tree, as an array [obs, tree, time, state]
+  const size_t num_states = forest->getData()->getNumberOfStates();
+  const size_t num_event_times = forest->getEventTimes().size();
+  NumericVector occupation(num_obs * num_trees * num_event_times * num_states);
+  for (size_t j = 0; j < num_trees; ++j) {
+    MultistateTree* tree = static_cast<MultistateTree*>(trees[j].get());
+    for (size_t i = 0; i < num_obs; ++i) {
+      const size_t leaf_id = tree->predictionLeafID(i);
+      vector<double> leaf_occupation = occupationProbabilitiesCpp(tree->getNA()[leaf_id], tree->getInitDist()[leaf_id], num_states, 1);
+      for (size_t t = 0; t < num_event_times; ++t) {
+        for (size_t state = 0; state < num_states; ++state) {
+          occupation[i + num_obs * (j + num_trees * (t + num_event_times * state))] = leaf_occupation[t * num_states + state];
+        }
+      }
+    }
+  }
+  occupation.attr("dim") = IntegerVector::create(num_obs, num_trees, num_event_times, num_states);
+  return List::create(
+    Named("curves") = curves,
+    Named("oob") = is_oob,
+    Named("init.available") = init_available,
+    Named("occupation") = occupation,
+    Named("censoring.times") = forest->getCensoringTimes()
+  );
+}
+
+// tests only: the VIMP contribution of every tree and whether the tree can score, as averaged by jfforest.vimp
+// [[Rcpp::export]]
+List testForestVIMPTrees(const List& JFForest, CharacterVector feature_name, int feature_seed, CharacterVector method,
+                         CharacterVector loss) {
+  MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+  const size_t num_states = forest->getData()->getNumberOfStates();
+  const size_t feature = forest->getData()->getFeatureID(as<string>(feature_name));
+  string loss_cpp = as<string>(loss);
+  vector<double> state_weights(num_states, loss_cpp == "kl" ? 1.0 : 1.0 / static_cast<double>(num_states));
+  vector<double> tree_vimp;
+  vector<unsigned char> tree_valid;
+  if (as<string>(method) == "permute") {
+    forest->computeVIMPTreesPermute(feature, feature_seed, loss_cpp, state_weights, tree_vimp, tree_valid);
+  } else {
+    forest->computeVIMPTreesRandom(feature, feature_seed, loss_cpp, state_weights, tree_vimp, tree_valid);
+  }
+  return List::create(Named("vimp") = tree_vimp, Named("valid") = vector<bool>(tree_valid.begin(), tree_valid.end()));
+}
+
+// tests only: the unperturbed OOB score of every tree used as the VIMP baseline (zero for trees which cannot score)
+// [[Rcpp::export]]
+NumericVector testForestVIMPBaseline(const List& JFForest, CharacterVector loss) {
+  MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+  const size_t num_states = forest->getData()->getNumberOfStates();
+  string loss_cpp = as<string>(loss);
+  vector<double> state_weights(num_states, loss_cpp == "kl" ? 1.0 : 1.0 / static_cast<double>(num_states));
+  return wrap(forest->testVIMPBaselineScores(loss_cpp, state_weights));
 }
 
 // for testing OpenMP

@@ -234,6 +234,7 @@ void MultistateTree::prepareMultistateData() {
     if (response_data->has_delayed_entry) {
         num_entered.assign(num_unique_event_times * num_states, 0);
         num_entered_daughter.assign(num_unique_event_times * num_states, 0);
+        inherited_observation_curves.assign(1, nullptr);    // the root has no ancestor
     }
 
     // retain the exact estimation sample, including bootstrap multiplicities, if censoring is computed lazily
@@ -374,6 +375,16 @@ void MultistateTree::resetDaughterQuantities() {
     if (response_data->has_delayed_entry) {
         num_entered_daughter.assign(num_unique_event_times * num_states, 0);
     }
+}
+
+// whether some of the given observations enter at time zero
+bool MultistateTree::hasZeroEntry(const vector<size_t>& indices) const {
+    for (size_t i : indices) {
+        if (data->getEntryTime(i) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // state distribution among the given observations entering at time zero (empty if none of them does)
@@ -765,6 +776,32 @@ bool MultistateTree::createSplit(size_t node_index) {
     inherited_split_init.push_back(split_initial_distribution);
     inherited_split_init.push_back(std::move(split_initial_distribution));
 
+    /*
+      with left truncation, the observation-probability curve of a leaf needs entries at time zero in its estimation
+      sample. A daughter without them (and therefore every node below it) uses the curve of the nearest ancestor with
+      such entries, which is this node if its own estimation sample has some. The curve is only computed when needed
+    */
+    if (response_data->has_delayed_entry) {
+        const vector<size_t>& parent_estimation = honest ? holdout_node_obs[node_index] : current_node_obs;
+        const vector<size_t>& left_estimation = honest ? holdout_left_indices : best_left_indices;
+        const vector<size_t>& right_estimation = honest ? holdout_right_indices : best_right_indices;
+        const bool left_has_zero_entries = hasZeroEntry(left_estimation);
+        const bool right_has_zero_entries = hasZeroEntry(right_estimation);
+        shared_ptr<const vector<double>> parent_curve;
+        if (!left_has_zero_entries || !right_has_zero_entries) {
+            if (hasZeroEntry(parent_estimation)) {
+                bool parent_has_zero_entries = false;
+                parent_curve = make_shared<const vector<double>>(
+                    observationProbabilityCurve(parent_estimation, parent_has_zero_entries));
+            } else {
+                parent_curve = inherited_observation_curves[node_index];
+            }
+        }
+        inherited_observation_curves.push_back(left_has_zero_entries ? nullptr : parent_curve);
+        inherited_observation_curves.push_back(right_has_zero_entries ? nullptr : parent_curve);
+        inherited_observation_curves[node_index].reset();   // an internal node never needs its own fallback again
+    }
+
     // a best split was found, update the tree
     node_sizes.push_back(best_left_indices.size());
     node_sizes.push_back(best_right_indices.size());
@@ -857,15 +894,38 @@ void MultistateTree::computeCensoringKM(size_t node_index) {
     computeCensoringKMExternal(indices, node_index);
 }
 
-void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index) {
-    vector<double> KM_full(num_censoring_times, 1);
+/*
+  Computes the estimated probability of being under observation, H(t) = P(L <= t < R), for an estimation sample of size n
+  on the censoring grid c_0 = 0 < c_1 < ... (which contains every entry and endpoint time). An observation is at risk at
+  grid time c_m when its entry index (0 for L = 0, otherwise the first grid time after L) is at most m and its endpoint
+  index (absorption or censoring) is at least m. With Y_m at risk, d_m absorptions, r_m censorings at c_m and a_{m+1}
+  entries joining the risk set at c_{m+1}, the number under observation and unabsorbed just after c_m is
+  Y(c_m+) = Y_{m+1} = Y_m - d_m - r_m + a_{m+1}, and the product-limit estimator of the absorption time is
+  S(c_m) = prod_{k <= m} (1 - d_k / Y_k). The curve H(c_m) = Y(c_m+) / (n S(c_m)) is computed recursively as
+
+      H(c_{-1}) = Y_0 / n,    H(c_m) = H(c_{m-1}) * (1 - (r_m - a_{m+1}) / (Y_m - d_m)),
+
+  restarting from the ratio itself after a period in which nobody is at risk. Without delayed entries a_{m+1} = 0 and
+  Y_0 = n, and the recursion is the Kaplan-Meier estimator of the censoring survival function (absorptions placed
+  before censorings at tied times), computed with exactly the same floating-point operations. With left truncation:
+  * H is extrapolated by its last value when nobody remains under observation and nobody enters later, as the
+    Kaplan-Meier estimator is;
+  * H is undefined (NaN) from the first time at which observations enter after everyone at risk has been absorbed
+    (S = 0), a failure of positivity;
+  * a sample without entries at time zero cannot anchor S at time zero. has_zero_entries reports this case, in which
+    the caller uses the curve of the nearest ancestor instead.
+*/
+vector<double> observationProbabilityCurve(const Data& data, const vector<double>& censoring_times,
+                                           const vector<size_t>& indices, const vector<size_t>* censoring_endpoint_ids,
+                                           const vector<size_t>* censoring_entry_ids, bool& has_zero_entries) {
+    const size_t num_censoring_times = censoring_times.size();
     vector<size_t> num_events(num_censoring_times, 0);
     vector<size_t> num_censored_endpoints(num_censoring_times, 0);
     vector<size_t> num_delayed_entries;       // only allocated for left-truncated data
     size_t num_initially_at_risk = 0;         // observations at risk from time zero
-    const vector<double>& times = data->getTimes();
-    const vector<size_t>& last_observed_times = data->getLastObservedTimes();
-    const vector<uint8_t>& censoring_states = data->getCensoringStates();
+    const vector<double>& times = data.getTimes();
+    const vector<size_t>& last_observed_times = data.getLastObservedTimes();
+    const vector<uint8_t>& censoring_states = data.getCensoringStates();
 
     // every selected observation belongs to one terminal leaf, so looking up endpoints here costs no more searches than
     // precomputing them for the full data and avoids retaining another size_t for every observation while growing
@@ -876,8 +936,8 @@ void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, s
         } else {
             double endpoint = times[last_observed_times[i]];
             endpoint_id = static_cast<size_t>(
-                lower_bound(censoring_times->begin(), censoring_times->end(), endpoint) -
-                censoring_times->begin());
+                lower_bound(censoring_times.begin(), censoring_times.end(), endpoint) -
+                censoring_times.begin());
         }
 
         /*
@@ -887,10 +947,10 @@ void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, s
         size_t entry_id = 0;
         if (censoring_entry_ids != nullptr) {
             entry_id = (*censoring_entry_ids)[i];
-        } else if (data->getEntryTime(i) > 0) {
+        } else if (data.getEntryTime(i) > 0) {
             entry_id = static_cast<size_t>(
-                upper_bound(censoring_times->begin(), censoring_times->end(), data->getEntryTime(i)) -
-                censoring_times->begin());
+                upper_bound(censoring_times.begin(), censoring_times.end(), data.getEntryTime(i)) -
+                censoring_times.begin());
         }
         if (entry_id > endpoint_id || entry_id >= num_censoring_times) {
             continue;
@@ -917,20 +977,71 @@ void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, s
         }
     }
 
+    has_zero_entries = num_initially_at_risk > 0;
+
     // endpoints at a time remain at risk at that time and are removed before the next censoring time
+    vector<double> curve(num_censoring_times, 1);
+    const double sample_size = static_cast<double>(indices.size());
     size_t current_num_at_risk = num_initially_at_risk;
+    double previous = indices.empty() ? 1.0 : static_cast<double>(num_initially_at_risk) / sample_size;
+    double absorption_survival = 1.0;         // S(c_m), only needed to restart the recursion
     for (size_t t = 0; t < num_censoring_times; ++t) {
         if (!num_delayed_entries.empty()) {
             current_num_at_risk += num_delayed_entries[t];
         }
-        double previous_KM = t == 0 ? 1.0 : KM_full[t - 1];
-        double denominator = static_cast<double>(current_num_at_risk) - num_events[t];
-        if (denominator > 0) {
-            KM_full[t] = previous_KM * (1.0 - num_censored_endpoints[t] / denominator);
-        } else {
-            KM_full[t] = previous_KM;
+        const size_t next_entries = !num_delayed_entries.empty() && t + 1 < num_censoring_times ?
+            num_delayed_entries[t + 1] : 0;
+        if (current_num_at_risk > 0) {
+            absorption_survival *= 1.0 - static_cast<double>(num_events[t]) / static_cast<double>(current_num_at_risk);
         }
+        double denominator = static_cast<double>(current_num_at_risk) - num_events[t];
+        double value;
+        if (std::isnan(previous)) {
+            value = previous;
+        } else if (denominator > 0) {
+            if (next_entries == 0) {
+                value = previous * (1.0 - num_censored_endpoints[t] / denominator);
+            } else {
+                value = previous * (1.0 - (static_cast<double>(num_censored_endpoints[t]) -
+                                           static_cast<double>(next_entries)) / denominator);
+            }
+        } else if (next_entries == 0) {
+            value = previous;
+        } else if (absorption_survival > 0) {
+            // nobody remains at risk after c_t (or everyone at risk is absorbed), but observations entering at c_t
+            // join the risk set at c_{t+1}: restart from the ratio Y(c_t+) / (n S(c_t))
+            value = static_cast<double>(next_entries) / (sample_size * absorption_survival);
+        } else {
+            value = numeric_limits<double>::quiet_NaN();
+        }
+        curve[t] = value;
+        previous = value;
         current_num_at_risk -= num_events[t] + num_censored_endpoints[t];
+    }
+    return curve;
+}
+
+vector<double> MultistateTree::observationProbabilityCurve(const vector<size_t>& indices, bool& has_zero_entries) const {
+    return ::observationProbabilityCurve(*data, *censoring_times, indices, censoring_endpoint_ids.get(),
+                                         censoring_entry_ids.get(), has_zero_entries);
+}
+
+void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index) {
+    bool has_zero_entries = false;
+    vector<double> KM_full = observationProbabilityCurve(indices, has_zero_entries);
+
+    /*
+      with left truncation, a leaf without entries at time zero uses the curve of its nearest ancestor with such entries,
+      and the curve is unavailable (NaN) without such an ancestor
+    */
+    if (data->isLeftTruncated() && !has_zero_entries) {
+        const shared_ptr<const vector<double>> fallback = node_index < inherited_observation_curves.size() ?
+            inherited_observation_curves[node_index] : nullptr;
+        if (fallback != nullptr) {
+            KM_full = *fallback;
+        } else {
+            KM_full.assign(num_censoring_times, numeric_limits<double>::quiet_NaN());
+        }
     }
 
     vector<double> KM_event;
@@ -982,6 +1093,7 @@ void MultistateTree::computeCensoringKMLazy() {
 
     // once the leaf estimators exist, neither the bootstrap indices nor the event-to-censoring lookup is needed again
     vector<uint32_t>().swap(censoring_indices);
+    vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
     vector<size_t>().swap(event_censoring_time_ids);
     censoring_endpoint_ids.reset();
     censoring_entry_ids.reset();
@@ -1306,6 +1418,83 @@ vector<vector<double>> MultistateTree::computeErrorPredictions(const Data& new_d
 // error estimation for multi-state trees
 //--------------------------------------------------------------------------------------
 
+/*
+  Inverse probability of observation weights for the multi-state scores, one row of weights on the event-time grid per
+  observation, each already divided by the number of observations. observation_probabilities holds one curve H on the
+  censoring grid per observation (the leaf or averaged leaf estimates). With entry time L, endpoint T and uncensored
+  meaning that the final state was reached (an absorption), an observation at event time t has weight
+  * 1 / H(t) if L <= t < T (under observation and not yet absorbed),
+  * 1 / H(T-) if T <= t, the endpoint is uncensored and the absorption was witnessed (L < T), with H(0-) := H(0) for an
+    observation absorbed at time zero (entering at time zero in an absorbing state),
+  * 0 otherwise: before entry, after censoring, or for an observation entering after time zero in an absorbing state.
+  H(t) is the curve at the last censoring-grid time at or before t, and H(T-) the curve at the last grid time before T.
+  Without left truncation, H is the censoring survival function and these are the usual inverse probability of
+  censoring weights, computed with the same floating-point operations as before.
+*/
+vector<double> computeIPCWMultistate(const Data& data, const vector<double>& unique_event_times,
+                                     const vector<double>& observation_probabilities, const vector<double>& censoring_times) {
+    const size_t num_obs = data.getNumberOfObs();
+    const size_t num_unique_event_times = unique_event_times.size();
+    const size_t num_censoring_times = censoring_times.size();
+    if (observation_probabilities.size() != num_obs * num_censoring_times) {
+        throw invalid_argument("The observation-probability curves do not match the observations and censoring grid");
+    }
+    const vector<double>& times = data.getTimes();
+    const vector<size_t>& last_observed_times = data.getLastObservedTimes();
+    const vector<uint8_t>& censoring_states = data.getCensoringStates();
+    vector<double> weights(num_obs * num_unique_event_times, 0);
+
+    // the last grid time at or before each event time (num_censoring_times if there is none)
+    vector<size_t> censoring_time_ids(num_unique_event_times, num_censoring_times);
+    for (size_t j = 0; j < num_unique_event_times; ++j) {
+        auto it = upper_bound(censoring_times.begin(), censoring_times.end(), unique_event_times[j]);
+        if (it != censoring_times.begin()) {
+            censoring_time_ids[j] = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
+        }
+    }
+
+    for (size_t row = 0; row < num_obs; ++row) {
+        const size_t curve_offset = row * num_censoring_times;
+        const double time = times[last_observed_times[row]];
+        const double entry_time = data.getEntryTime(row);
+        const bool uncensored = censoring_states[row] == 0;
+        // an absorption is witnessed if it happens after entry; absorption at time zero follows an entry at time zero
+        const bool witnessed = uncensored && (time > entry_time || time == 0);
+
+        // H(T-): the curve at the last grid time before T, or H(0) for an absorption at time zero
+        double censoring_before_event = 1;
+        auto it = lower_bound(censoring_times.begin(), censoring_times.end(), time);
+        if (it != censoring_times.begin()) {
+            size_t source_id = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
+            censoring_before_event = observation_probabilities[curve_offset + source_id];
+        } else if (num_censoring_times > 0 && censoring_times[0] <= time) {
+            censoring_before_event = observation_probabilities[curve_offset];
+        }
+
+        for (size_t j = 0; j < num_unique_event_times; ++j) {
+            // the state is unobserved before the entry time
+            if (unique_event_times[j] < entry_time) {
+                continue;
+            }
+            size_t index = row * num_unique_event_times + j;
+            if (time <= unique_event_times[j] && uncensored) {
+                if (witnessed && censoring_before_event > 0) {
+                    weights[index] = 1 / (num_obs * censoring_before_event);
+                }
+            }
+            else if (time > unique_event_times[j]) {
+                double cens = censoring_time_ids[j] == num_censoring_times ? 1 :
+                    observation_probabilities[curve_offset + censoring_time_ids[j]];
+                if (cens > 0) {
+                    weights[index] = 1 / (num_obs * cens);
+                }
+            }
+            // the remaining case (censored before the event time) has weight zero
+        }
+    }
+    return weights;
+}
+
 // same function as above but where the occupation probabilities are instead given by a flattened vector
 vector<double> computeBrierScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,
                                               const vector<double>& occupation_probs, const vector<double>& state_weights) {
@@ -1424,11 +1613,22 @@ vector<double> uniqueEventTimesMultistate(const vector<double>& times, const vec
     return result;
 }
 
-vector<double> uniqueCensoringTimesMultistate(const vector<double>& unique_event_times, const vector<double>& times, const vector<size_t>& last_observed_times) {
+/*
+  the censoring grid contains the event times and every endpoint. With max_response_length > 0, it also contains every
+  entry time, which are all zero without left truncation. The observation-probability curves then only change at grid
+  times, so a curve is exactly represented by its values on the grid
+*/
+vector<double> uniqueCensoringTimesMultistate(const vector<double>& unique_event_times, const vector<double>& times,
+                                              const vector<size_t>& last_observed_times, size_t max_response_length) {
     vector<double> result = unique_event_times;
-    result.reserve(unique_event_times.size() + last_observed_times.size());
+    result.reserve(unique_event_times.size() + 2 * last_observed_times.size());
     for (size_t id : last_observed_times) {
         result.push_back(times[id]);
+    }
+    if (max_response_length > 0) {
+        for (size_t offset = 0; offset < times.size(); offset += max_response_length) {
+            result.push_back(times[offset]);
+        }
     }
 
     sort(result.begin(), result.end());
@@ -1560,7 +1760,24 @@ vector<size_t> computeResponseEventTimeIDsMultistate(const vector<double>& uniqu
   computes the observed state directly from each response path. The generic Data implementation reconstructs dense jump,
   cumulative-jump, at-risk and censoring arrays for every observation; scoring only needs one true state bit at each time.
 */
-vector<bool> computeStateIndicatorsMultistate(const Data& data, const vector<size_t>& response_event_time_ids, size_t num_unique_event_times) {
+/*
+  the first event time at which the state of a trajectory is observed: zero for an entry at time zero and otherwise the
+  first event time at or after the entry time L, since the state at entry is recorded. response_entry_id is the entry
+  ID of computeResponseEventTimeIDsMultistate (the first time after L, at which the trajectory joins the risk sets),
+  which thinning can move back to the first binned transition; the observed state then starts there as well
+*/
+size_t observedEntryEventTimeID(const vector<double>& unique_event_times, double entry_time, size_t response_entry_id) {
+    if (entry_time <= 0) {
+        return 0;
+    }
+    size_t first_at_or_after = static_cast<size_t>(
+        lower_bound(unique_event_times.begin(), unique_event_times.end(), entry_time) - unique_event_times.begin());
+    return min(first_at_or_after, response_entry_id);
+}
+
+vector<bool> computeStateIndicatorsMultistate(const Data& data, const vector<size_t>& response_event_time_ids,
+                                              const vector<double>& unique_event_times) {
+    const size_t num_unique_event_times = unique_event_times.size();
     const vector<uint8_t>& states = data.getStates();
     const vector<size_t>& last_observed_times = data.getLastObservedTimes();
     const vector<uint8_t>& censoring_states = data.getCensoringStates();
@@ -1589,7 +1806,8 @@ vector<bool> computeStateIndicatorsMultistate(const Data& data, const vector<siz
             censoring_time_id = response_event_time_ids[last_observed_times[i]];
         }
         // the state of a left-truncated trajectory is not observed before it enters (entry ID zero without truncation)
-        size_t entry_time_id = response_event_time_ids[response_offset];
+        size_t entry_time_id = observedEntryEventTimeID(unique_event_times, data.getEntryTime(i),
+                                                        response_event_time_ids[response_offset]);
 
         // for every unique event time, determine the state indicator
         for (size_t t = entry_time_id; t < num_unique_event_times; ++t) {

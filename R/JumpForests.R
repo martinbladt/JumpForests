@@ -86,10 +86,11 @@
 #' @section Left truncation:
 #'   Multi-state observations may enter after time zero (delayed entry). An
 #'   observation with entry time `L` and censoring time `R` is at risk on
-#'   `(L, R]`, which is how the Nelson--Aalen estimators, the splitting rules
-#'   and the leaf Kaplan--Meier estimators of the censoring distribution handle
-#'   left truncation; censoring and truncation must be independent of the jump
-#'   process given the features.
+#'   `(L, R]`, which is how the Nelson--Aalen estimators and the splitting rules
+#'   handle left truncation; entry and censoring times must be independent of
+#'   the jump process given the features. Observations absorbed before their
+#'   entry time are kept in the data, entering in their absorbing state (a
+#'   path with a single time and state).
 #'
 #'   The initial distribution in a leaf is estimated from the leaf's observations
 #'   entering at time zero, as the share of them starting in each state. A leaf
@@ -104,12 +105,26 @@
 #'   supplied or unavailable (summed over trees for forests). Forest predictions
 #'   average the initial distributions of the trees whose leaves have one.
 #'
-#'   Prediction errors and variable importance are not yet available for
-#'   left-truncated data, since their inverse probability of censoring weights do
-#'   not account for delayed entry; training errors are therefore not computed.
-#'   The weighted splitting rules `"petoprentice"` and `"flemingharrington"`
-#'   need some observation entering at time zero or a supplied
-#'   `initial_distribution`.
+#'   Prediction errors and variable importance weight each observation by the
+#'   inverse of its estimated probability of being observed. An observation is
+#'   scored from its entry time on; while unabsorbed and under observation at
+#'   time `t` its weight is `1 / H(t)`, with `H(t) = P(L <= t < R | x)` the
+#'   probability of being under observation, and after an observed absorption at
+#'   time `T` its weight is `1 / H(T-)`. An observation entering in an absorbing
+#'   state after time zero gets no weight. `H` is estimated in every leaf as
+#'   `H(t) = Y(t+) / (n S(t))`, where `n` is the number of estimation
+#'   observations in the leaf (including those entering in an absorbing state),
+#'   `Y(t+)` the number of them under observation and unabsorbed just after `t`,
+#'   and `S` the product-limit (delayed-entry Kaplan--Meier) estimator of the time
+#'   to absorption. This requires no assumption on how entry and censoring times
+#'   depend on each other. Without left truncation, `H` is exactly the leaf
+#'   Kaplan--Meier estimator of the censoring survival function, so the errors are
+#'   the usual inverse probability of censoring weighted errors. A leaf without
+#'   observations entering at time zero uses the estimate of its nearest ancestor
+#'   which has some, and errors are unavailable if no training observation enters
+#'   at time zero. The weighted splitting rules `"petoprentice"` and
+#'   `"flemingharrington"` need some observation entering at time zero or a
+#'   supplied `initial_distribution`.
 #'
 #' @return A fitted tree object as a list with class `jf_tree`. Use `print()`
 #'   for a summary and `predict()` for predictions. Multi-state prediction
@@ -118,7 +133,11 @@
 #'   leaf Kaplan-Meier estimates of the censoring survival probability, with
 #'   one row per observation on `unique.event.times`. The estimates on the
 #'   full censoring-time grid are in `censoring.full`, with times in
-#'   `censoring.times`.
+#'   `censoring.times`. For left-truncated multi-state data, these are instead
+#'   the leaf estimates of the probability of being under observation used by
+#'   the error weights (see the section on left truncation), which reduce to
+#'   the censoring survival probabilities without truncation; `NaN` marks times
+#'   at which a leaf cannot estimate it.
 #' @md
 #' @export
 #'
@@ -462,12 +481,16 @@ jftree.predict <- function(tree_list, new_data = NULL, compute_censoring = FALSE
 #'   Survival and multi-state probability scores account for censoring using
 #'   inverse censoring probability weights estimated by the fitted tree.
 #'
-#'   Multi-state errors are not yet available for left-truncated data, whether
-#'   the model was fitted to such data or `jump_data` contains observations
-#'   entering after time zero: their censoring weights do not yet account for
-#'   delayed entry. A model fitted to left-truncated data can still be evaluated
-#'   on new observations followed from time zero, provided that every prediction
-#'   has an initial distribution.
+#'   For left-truncated data, the weights are inverse probabilities of being
+#'   observed, as described in the section on left truncation in [jftree()];
+#'   without truncation they are the usual inverse censoring probability
+#'   weights. Evaluation paths may enter after time zero and are scored from
+#'   their entry time on. They are weighted by the probabilities of being under
+#'   observation estimated from the training data, which assumes that the
+#'   evaluation data have the same entry and censoring mechanism; a warning is
+#'   given if exactly one of the two data sets is left-truncated. Errors are
+#'   unavailable for a model fitted to left-truncated data without observations
+#'   entering at time zero, and every prediction needs an initial distribution.
 #'
 #' @return A named list of error metrics. Smaller losses are better; larger
 #'   `R2` is better.
@@ -518,7 +541,7 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
                   "IKL.error" = tree_list$ikl, "normalised.IKL.error" = tree_list$ikl.normalised))
     }
     if (tree_list$tree.type == "Multi-state") {
-      stop_if_left_truncated(tree_list, "jftree.error", "Training errors")
+      stop_if_observation_unestimable(tree_list, "jftree.error", "Training errors")
       return(list("IBS.error" = tree_list$ibs, "normalised.IBS.error" = tree_list$ibs.normalised,
                   "IKL.error" = tree_list$ikl, "normalised.IKL.error" = tree_list$ikl.normalised,
                   "IS.error" = tree_list$is, "normalised.IS.error" = tree_list$is.normalised))
@@ -548,11 +571,8 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
       num_states <- length(tree_list$init[[1]])
     }
     jump <- validate_jump_data(jump_data, nrow(new_data), "jftree.error", max_states = num_states)
-    if (jump$left_truncated) {
-      stop("jftree.error(): prediction errors are not yet available for left-truncated evaluation data ",
-           "(trajectories entering after time zero), because the censoring weights do not yet account for ",
-           "delayed entry.", call. = FALSE)
-    }
+    stop_if_observation_unestimable(tree_list, "jftree.error", "Prediction errors")
+    warn_entry_mismatch(tree_list, jump, "jftree.error")
     jump_data <- jump$data
     max_response_length <- jump$max_response_length
     if (is.null(state_weights)) {
@@ -694,10 +714,11 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #' @section Left truncation:
 #'   Multi-state observations may enter after time zero (delayed entry). An
 #'   observation with entry time `L` and censoring time `R` is at risk on
-#'   `(L, R]`, which is how the Nelson--Aalen estimators, the splitting rules
-#'   and the leaf Kaplan--Meier estimators of the censoring distribution handle
-#'   left truncation; censoring and truncation must be independent of the jump
-#'   process given the features.
+#'   `(L, R]`, which is how the Nelson--Aalen estimators and the splitting rules
+#'   handle left truncation; entry and censoring times must be independent of
+#'   the jump process given the features. Observations absorbed before their
+#'   entry time are kept in the data, entering in their absorbing state (a
+#'   path with a single time and state).
 #'
 #'   The initial distribution in a leaf is estimated from the leaf's observations
 #'   entering at time zero, as the share of them starting in each state. A leaf
@@ -712,12 +733,26 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   supplied or unavailable (summed over trees for forests). Forest predictions
 #'   average the initial distributions of the trees whose leaves have one.
 #'
-#'   Prediction errors and variable importance are not yet available for
-#'   left-truncated data, since their inverse probability of censoring weights do
-#'   not account for delayed entry; training errors are therefore not computed.
-#'   The weighted splitting rules `"petoprentice"` and `"flemingharrington"`
-#'   need some observation entering at time zero or a supplied
-#'   `initial_distribution`.
+#'   Prediction errors and variable importance weight each observation by the
+#'   inverse of its estimated probability of being observed. An observation is
+#'   scored from its entry time on; while unabsorbed and under observation at
+#'   time `t` its weight is `1 / H(t)`, with `H(t) = P(L <= t < R | x)` the
+#'   probability of being under observation, and after an observed absorption at
+#'   time `T` its weight is `1 / H(T-)`. An observation entering in an absorbing
+#'   state after time zero gets no weight. `H` is estimated in every leaf as
+#'   `H(t) = Y(t+) / (n S(t))`, where `n` is the number of estimation
+#'   observations in the leaf (including those entering in an absorbing state),
+#'   `Y(t+)` the number of them under observation and unabsorbed just after `t`,
+#'   and `S` the product-limit (delayed-entry Kaplan--Meier) estimator of the time
+#'   to absorption. This requires no assumption on how entry and censoring times
+#'   depend on each other. Without left truncation, `H` is exactly the leaf
+#'   Kaplan--Meier estimator of the censoring survival function, so the errors are
+#'   the usual inverse probability of censoring weighted errors. A leaf without
+#'   observations entering at time zero uses the estimate of its nearest ancestor
+#'   which has some, and errors are unavailable if no training observation enters
+#'   at time zero. The weighted splitting rules `"petoprentice"` and
+#'   `"flemingharrington"` need some observation entering at time zero or a
+#'   supplied `initial_distribution`.
 #'
 #' @return A fitted forest object as a list with class `jf_forest`. Use
 #'   `print()` for a summary and `predict()` for predictions. When saved,
@@ -728,6 +763,9 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   `censoring.oob` contains OOB estimates of the censoring survival
 #'   probability obtained by averaging leaf Kaplan-Meier estimators, with
 #'   one row per observation and one column per time in `unique.event.times`.
+#'   For left-truncated multi-state data, it instead averages the leaf
+#'   estimates of the probability of being under observation (see the section
+#'   on left truncation) over the trees in which they are available.
 #'   OOB estimates require OOB trees for the observation. With
 #'   `save_predictions = FALSE`, survival and multi-state
 #'   prediction and error fields are initially `NULL`.
@@ -1094,10 +1132,10 @@ validate_supplied_initial_distribution <- function(initial_distribution, num_sta
 
 # Informs about consequences of the entry times when fitting a multi-state model.
 inform_left_truncation <- function(jump, initial_distribution) {
-  if (jump$left_truncated) {
-    message("The jump data are left-truncated: ", jump$num_zero_entries, " of ", length(jump$data),
-            " trajectories enter at time zero. Prediction errors and variable importance are not yet available ",
-            "for left-truncated data, so no errors were computed.")
+  if (jump$left_truncated && jump$num_zero_entries == 0) {
+    message("The jump data are left-truncated and no trajectory enters at time zero, so the probability of being ",
+            "under observation cannot be estimated: prediction errors and variable importance are unavailable, ",
+            "and no errors were computed.")
   }
   if (jump$num_zero_entries == 0 && length(initial_distribution) == 0) {
     message("No trajectory enters at time zero, so the initial distribution cannot be estimated ",
@@ -1117,12 +1155,31 @@ check_weighted_splitrule_initial <- function(splitrule, jump, initial_distributi
   }
 }
 
-# Refuses error and importance calculations for left-truncated data (see inform_left_truncation).
-stop_if_left_truncated <- function(model, caller, what = "Prediction errors") {
-  if (isTRUE(model$left.truncation)) {
-    stop(caller, "(): ", what, " are not yet available for models fitted to left-truncated data ",
-         "(trajectories entering after time zero), because the censoring weights do not yet account for ",
-         "delayed entry.", call. = FALSE)
+# Refuses error and importance calculations when the probability of being under observation cannot be estimated,
+# i.e. for left-truncated training data without trajectories entering at time zero (see inform_left_truncation).
+# Stored errors are also missing when no estimation sample of the tree(s) has such trajectories (an honest tree whose
+# holdout sample has none); the C++ code reports this case when the errors are recomputed.
+stop_if_observation_unestimable <- function(model, caller, what = "Prediction errors") {
+  if (isTRUE(model$left.truncation) && isTRUE(model$num.zero.entries == 0)) {
+    stop(caller, "(): ", what, " are unavailable because no training trajectory enters at time zero: the ",
+         "probability of being under observation of left-truncated data is estimated from time zero on.",
+         call. = FALSE)
+  }
+  if (what == "Training errors" && isTRUE(model$left.truncation) && isTRUE(is.na(model$ibs))) {
+    stop(caller, "(): ", what, " are unavailable because the tree's estimation sample (the holdout sample of an ",
+         "honest tree) has no trajectory entering at time zero.", call. = FALSE)
+  }
+}
+
+# Errors on new data weight the evaluation paths by the observation probabilities estimated from the training data,
+# which assumes that both are observed in the same way. A visible difference in delayed entry deserves a warning.
+warn_entry_mismatch <- function(model, jump, caller) {
+  model_truncated <- isTRUE(model$left.truncation)
+  if (model_truncated != isTRUE(jump$left_truncated)) {
+    warning(caller, "(): the ", if (model_truncated) "training" else "evaluation", " data are left-truncated but the ",
+            if (model_truncated) "evaluation" else "training", " data are not. The error weights use the ",
+            "probabilities of being under observation estimated from the training data, which assumes that both ",
+            "data sets have the same entry and censoring mechanism.", call. = FALSE)
   }
 }
 
@@ -1340,12 +1397,20 @@ jfforest.predict <- function(forest_list, new_data = NULL, compute_censoring = F
 #'   inverse censoring probability weights. Training errors use OOB censoring
 #'   estimates; new-data errors use censoring estimates from all trees.
 #'
-#'   Multi-state errors are not yet available for left-truncated data, whether
-#'   the model was fitted to such data or `jump_data` contains observations
-#'   entering after time zero: their censoring weights do not yet account for
-#'   delayed entry. A model fitted to left-truncated data can still be evaluated
-#'   on new observations followed from time zero, provided that every prediction
-#'   has an initial distribution.
+#'   For left-truncated data, the weights are inverse probabilities of being
+#'   observed, as described in the section on left truncation in [jfforest()];
+#'   without truncation they are the usual inverse censoring probability
+#'   weights. The leaf estimates of the probability of being under observation
+#'   are averaged over the (OOB) trees in which they are available. OOB errors
+#'   leave out observations whose OOB trees have no initial distribution, as
+#'   they leave out observations without OOB trees. Evaluation paths may enter
+#'   after time zero and are scored from their entry time on. They are weighted
+#'   by the probabilities of being under observation estimated from the
+#'   training data, which assumes that the evaluation data have the same entry
+#'   and censoring mechanism; a warning is given if exactly one of the two data
+#'   sets is left-truncated. Errors are unavailable for a forest fitted to
+#'   left-truncated data without observations entering at time zero, and every
+#'   new-data prediction needs an initial distribution.
 #'
 #' @return A named list of error metrics. Smaller losses are better; larger
 #'   `R2` is better.
@@ -1405,8 +1470,8 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
       }
     }
     if (forest_list$tree.type == "Multi-state") {
-      stop_if_left_truncated(forest_list, "jfforest.error", "OOB prediction errors")
-      if (!is.null(forest_list$ibs) && is.null(state_weights)) {
+      stop_if_observation_unestimable(forest_list, "jfforest.error", "OOB prediction errors")
+      if (!is.null(forest_list$ibs) && !isTRUE(is.na(forest_list$ibs)) && is.null(state_weights)) {
         return(list("IBS.error" = forest_list$ibs,
                     "normalised.IBS.error" = forest_list$ibs.normalised,
                     "IKL.error" = forest_list$ikl,
@@ -1442,11 +1507,8 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
     processed_data <- preprocess_data(new_data, forest_list$categorical.levels)
     num_states <- forest_list$num.states
     jump <- validate_jump_data(jump_data, nrow(new_data), "jfforest.error", max_states = num_states)
-    if (jump$left_truncated) {
-      stop("jfforest.error(): prediction errors are not yet available for left-truncated evaluation data ",
-           "(trajectories entering after time zero), because the censoring weights do not yet account for ",
-           "delayed entry.", call. = FALSE)
-    }
+    stop_if_observation_unestimable(forest_list, "jfforest.error", "Prediction errors")
+    warn_entry_mismatch(forest_list, jump, "jfforest.error")
     jump_data <- jump$data
     max_response_length <- jump$max_response_length
     if (is.null(num_states)) {
@@ -1527,9 +1589,12 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
 #'   Censoring weights from the unperturbed leaf assignments are retained
 #'   when evaluating perturbed predictions.
 #'
-#'   Variable importance is not yet available for multi-state forests fitted to
-#'   left-truncated data (see [jfforest()]), because the underlying censoring
-#'   weights do not yet account for delayed entry.
+#'   For multi-state forests fitted to left-truncated data, the weights are the
+#'   inverse probabilities of being observed described in [jfforest()], and
+#'   observations are scored from their entry time on. Trees without
+#'   observations entering at time zero in their estimation sample cannot
+#'   estimate these probabilities and are left out of the average. Importance
+#'   is unavailable if no training observation enters at time zero.
 #'
 #'   The forest must have OOB observations; sampling without replacement at
 #'   `sample_rate = 1` leaves none. Survival concordance also needs comparable
@@ -1549,7 +1614,7 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
 #'
 jfforest.vimp <- function(forest_list, feature = NULL, seed = NULL, method = "permute", loss = "default") {
   if (forest_list$tree.type == "Multi-state") {
-    stop_if_left_truncated(forest_list, "jfforest.vimp", "Variable importance measures")
+    stop_if_observation_unestimable(forest_list, "jfforest.vimp", "Variable importance measures")
   }
   if (is.null(seed)) {
     seed <- runif(n = 1, min = 1, max = 10^6)
@@ -1634,8 +1699,8 @@ print_tree <- function(tree_list, full = FALSE) {
       cat("Unique event times:", tree_list$unique.event.times, "\n")
     }
     print_entry_information(tree_list)
-    if (isTRUE(tree_list$left.truncation)) {
-      cat("Training errors: not yet available for left-truncated data\n")
+    if (isTRUE(tree_list$left.truncation) && isTRUE(tree_list$num.zero.entries == 0)) {
+      cat("Training errors: unavailable (no trajectory enters at time zero)\n")
     } else {
       cat("Training error (IBS):", tree_list$ibs, "\n")
       cat("Training error (normalised IBS):", tree_list$ibs.normalised, "\n")
@@ -1756,8 +1821,8 @@ print_forest <- function(forest_list) {
       cat("Unique event times:", forest_list$unique.event.times, "\n")
     }
     print_entry_information(forest_list)
-    if (isTRUE(forest_list$left.truncation)) {
-      cat("OOB errors: not yet available for left-truncated data\n")
+    if (isTRUE(forest_list$left.truncation) && isTRUE(forest_list$num.zero.entries == 0)) {
+      cat("OOB errors: unavailable (no trajectory enters at time zero)\n")
     } else if (!is.null(forest_list$ibs)) {
       cat("OOB error (IBS):", forest_list$ibs, "\n")
       cat("OOB error (normalised IBS):", forest_list$ibs.normalised, "\n")
@@ -2310,4 +2375,14 @@ print.jf_vimp <- function(x, n = 20L, ...) {
     "or $vimp$x. Use unlist(result$vimp) to obtain a named numeric vector.\n"
   ))
   invisible(x)
+}
+
+# for tests: the observation-probability curve of the sample `indices` (one-based, repeats allowed) on the censoring
+# grid of a model fitted to `jump_data`
+test_observation_probability_curve <- function(jump_data, feature_data, indices, num_event_times = 0) {
+  jump <- validate_jump_data(jump_data, nrow(feature_data), "test_observation_probability_curve")
+  processed_data <- preprocess_data(feature_data)
+  testObservationProbabilityCurve(jump$data, jump$max_response_length, jump$num_states, processed_data$data,
+                                  seq_len(ncol(feature_data)) - 1, processed_data$categorical,
+                                  processed_data$unique_values, as.integer(indices), num_event_times)
 }

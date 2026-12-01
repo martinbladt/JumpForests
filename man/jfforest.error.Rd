@@ -78,10 +78,18 @@ Survival and multi-state probability scores account for censoring using
 inverse censoring probability weights. Training errors use OOB censoring
 estimates; new-data errors use censoring estimates from all trees.
 
-Multi-state errors are not yet available for left-truncated data, whether
-the model was fitted to such data or \code{jump_data} contains observations
-entering after time zero: their censoring weights do not yet account for
-delayed entry. A model fitted to left-truncated data can still be evaluated
-on new observations followed from time zero, provided that every prediction
-has an initial distribution.
+For left-truncated data, the weights are inverse probabilities of being
+observed, as described in the section on left truncation in \code{\link[=jfforest]{jfforest()}};
+without truncation they are the usual inverse censoring probability
+weights. The leaf estimates of the probability of being under observation
+are averaged over the (OOB) trees in which they are available. OOB errors
+leave out observations whose OOB trees have no initial distribution, as
+they leave out observations without OOB trees. Evaluation paths may enter
+after time zero and are scored from their entry time on. They are weighted
+by the probabilities of being under observation estimated from the
+training data, which assumes that the evaluation data have the same entry
+and censoring mechanism; a warning is given if exactly one of the two data
+sets is left-truncated. Errors are unavailable for a forest fitted to
+left-truncated data without observations entering at time zero, and every
+new-data prediction needs an initial distribution.
 }

@@ -449,6 +449,63 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// testObservationProbabilityCurve
+List testObservationProbabilityCurve(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, IntegerVector indices, size_t num_event_times);
+RcppExport SEXP _JumpForests_testObservationProbabilityCurve(SEXP jump_dataSEXP, SEXP max_response_lengthSEXP, SEXP num_statesSEXP, SEXP df_featuresSEXP, SEXP feature_indicesSEXP, SEXP categoricalSEXP, SEXP uniqueSEXP, SEXP indicesSEXP, SEXP num_event_timesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type jump_data(jump_dataSEXP);
+    Rcpp::traits::input_parameter< uint8_t >::type max_response_length(max_response_lengthSEXP);
+    Rcpp::traits::input_parameter< uint8_t >::type num_states(num_statesSEXP);
+    Rcpp::traits::input_parameter< DataFrame >::type df_features(df_featuresSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type feature_indices(feature_indicesSEXP);
+    Rcpp::traits::input_parameter< LogicalVector >::type categorical(categoricalSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type unique(uniqueSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type indices(indicesSEXP);
+    Rcpp::traits::input_parameter< size_t >::type num_event_times(num_event_timesSEXP);
+    rcpp_result_gen = Rcpp::wrap(testObservationProbabilityCurve(jump_data, max_response_length, num_states, df_features, feature_indices, categorical, unique, indices, num_event_times));
+    return rcpp_result_gen;
+END_RCPP
+}
+// testForestObservationCurves
+List testForestObservationCurves(const List& JFForest);
+RcppExport SEXP _JumpForests_testForestObservationCurves(SEXP JFForestSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const List& >::type JFForest(JFForestSEXP);
+    rcpp_result_gen = Rcpp::wrap(testForestObservationCurves(JFForest));
+    return rcpp_result_gen;
+END_RCPP
+}
+// testForestVIMPTrees
+List testForestVIMPTrees(const List& JFForest, CharacterVector feature_name, int feature_seed, CharacterVector method, CharacterVector loss);
+RcppExport SEXP _JumpForests_testForestVIMPTrees(SEXP JFForestSEXP, SEXP feature_nameSEXP, SEXP feature_seedSEXP, SEXP methodSEXP, SEXP lossSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const List& >::type JFForest(JFForestSEXP);
+    Rcpp::traits::input_parameter< CharacterVector >::type feature_name(feature_nameSEXP);
+    Rcpp::traits::input_parameter< int >::type feature_seed(feature_seedSEXP);
+    Rcpp::traits::input_parameter< CharacterVector >::type method(methodSEXP);
+    Rcpp::traits::input_parameter< CharacterVector >::type loss(lossSEXP);
+    rcpp_result_gen = Rcpp::wrap(testForestVIMPTrees(JFForest, feature_name, feature_seed, method, loss));
+    return rcpp_result_gen;
+END_RCPP
+}
+// testForestVIMPBaseline
+NumericVector testForestVIMPBaseline(const List& JFForest, CharacterVector loss);
+RcppExport SEXP _JumpForests_testForestVIMPBaseline(SEXP JFForestSEXP, SEXP lossSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< const List& >::type JFForest(JFForestSEXP);
+    Rcpp::traits::input_parameter< CharacterVector >::type loss(lossSEXP);
+    rcpp_result_gen = Rcpp::wrap(testForestVIMPBaseline(JFForest, loss));
+    return rcpp_result_gen;
+END_RCPP
+}
 // test_omp
 void test_omp();
 RcppExport SEXP _JumpForests_test_omp() {
@@ -515,6 +572,10 @@ static const R_CallMethodDef CallEntries[] = {
     {"_JumpForests_testUniqueEventTimesThinning", (DL_FUNC) &_JumpForests_testUniqueEventTimesThinning, 2},
     {"_JumpForests_getMultistateInitialSources", (DL_FUNC) &_JumpForests_getMultistateInitialSources, 1},
     {"_JumpForests_testHonestTreePartition", (DL_FUNC) &_JumpForests_testHonestTreePartition, 2},
+    {"_JumpForests_testObservationProbabilityCurve", (DL_FUNC) &_JumpForests_testObservationProbabilityCurve, 9},
+    {"_JumpForests_testForestObservationCurves", (DL_FUNC) &_JumpForests_testForestObservationCurves, 1},
+    {"_JumpForests_testForestVIMPTrees", (DL_FUNC) &_JumpForests_testForestVIMPTrees, 5},
+    {"_JumpForests_testForestVIMPBaseline", (DL_FUNC) &_JumpForests_testForestVIMPBaseline, 2},
     {"_JumpForests_test_omp", (DL_FUNC) &_JumpForests_test_omp, 0},
     {"_JumpForests_getNodeSize", (DL_FUNC) &_JumpForests_getNodeSize, 2},
     {"_JumpForests_JFCppForestLeafVarianceMultistate", (DL_FUNC) &_JumpForests_JFCppForestLeafVarianceMultistate, 7},

@@ -114,9 +114,9 @@ for every other rule and model type. The default is \code{NULL}.}
 multi-state models: a vector of probabilities, one per state in the order
 \verb{1, ..., num_states}, summing to one. It is used in every leaf instead of
 the estimated initial distribution (for example \code{c(1, 0, 0)} when every
-individual starts in state 1), also without left truncation. \code{NULL} (the
-default) estimates the initial distribution from the observations entering
-at time zero.}
+individual starts in state 1 for a three-state model), also without left
+truncation. \code{NULL} (the default) estimates the initial distribution from
+the observations entering at time zero.}
 }
 \value{
 A fitted tree object as a list with class \code{jf_tree}. Use \code{print()}
@@ -126,7 +126,11 @@ lists print compact summaries. Training predictions are stored in
 leaf Kaplan-Meier estimates of the censoring survival probability, with
 one row per observation on \code{unique.event.times}. The estimates on the
 full censoring-time grid are in \code{censoring.full}, with times in
-\code{censoring.times}.
+\code{censoring.times}. For left-truncated multi-state data, these are instead
+the leaf estimates of the probability of being under observation used by
+the error weights (see the section on left truncation), which reduce to
+the censoring survival probabilities without truncation; \code{NaN} marks times
+at which a leaf cannot estimate it.
 }
 \description{
 Fits a single regression, classification, survival, or multi-state tree.
@@ -135,10 +139,11 @@ Fits a single regression, classification, survival, or multi-state tree.
 
 Multi-state observations may enter after time zero (delayed entry). An
 observation with entry time \code{L} and censoring time \code{R} is at risk on
-\verb{(L, R]}, which is how the Nelson--Aalen estimators, the splitting rules
-and the leaf Kaplan--Meier estimators of the censoring distribution handle
-left truncation; censoring and truncation must be independent of the jump
-process given the features.
+\verb{(L, R]}, which is how the Nelson--Aalen estimators and the splitting rules
+handle left truncation; entry and censoring times must be independent of
+the jump process given the features. Observations absorbed before their
+entry time are kept in the data, entering in their absorbing state (a
+path with a single time and state).
 
 The initial distribution in a leaf is estimated from the leaf's observations
 entering at time zero, as the share of them starting in each state. A leaf
@@ -153,11 +158,25 @@ of leaves whose initial distribution is estimated, inherited from an ancestor,
 supplied or unavailable (summed over trees for forests). Forest predictions
 average the initial distributions of the trees whose leaves have one.
 
-Prediction errors and variable importance are not yet available for
-left-truncated data, since their inverse probability of censoring weights do
-not account for delayed entry; training errors are therefore not computed.
-The weighted splitting rules \code{"petoprentice"} and \code{"flemingharrington"}
-need some observation entering at time zero or a supplied
-\code{initial_distribution}.
+Prediction errors and variable importance weight each observation by the
+inverse of its estimated probability of being observed. An observation is
+scored from its entry time on; while unabsorbed and under observation at
+time \code{t} its weight is \code{1 / H(t)}, with \verb{H(t) = P(L <= t < R | x)} the
+probability of being under observation, and after an observed absorption at
+time \code{T} its weight is \verb{1 / H(T-)}. An observation entering in an absorbing
+state after time zero gets no weight. \code{H} is estimated in every leaf as
+\verb{H(t) = Y(t+) / (n S(t))}, where \code{n} is the number of estimation
+observations in the leaf (including those entering in an absorbing state),
+\verb{Y(t+)} the number of them under observation and unabsorbed just after \code{t},
+and \code{S} the product-limit (delayed-entry Kaplan--Meier) estimator of the time
+to absorption. This requires no assumption on how entry and censoring times
+depend on each other. Without left truncation, \code{H} is exactly the leaf
+Kaplan--Meier estimator of the censoring survival function, so the errors are
+the usual inverse probability of censoring weighted errors. A leaf without
+observations entering at time zero uses the estimate of its nearest ancestor
+which has some, and errors are unavailable if no training observation enters
+at time zero. The weighted splitting rules \code{"petoprentice"} and
+\code{"flemingharrington"} need some observation entering at time zero or a
+supplied \code{initial_distribution}.
 }
 
