@@ -131,8 +131,9 @@ affect error calculations, not splitting or prediction.}
 a-exponents, one for each state \verb{1, ..., num_states}. \code{NULL} uses one for
 every state. Only valid for multi-state forests with
 \code{splitrule = "flemingharrington"}. A transition from state \code{s} is weighted
-by \eqn{p_s(t)^{a_s}(1-p_s(t))^{b_s}}, where \eqn{p_s(t)} is the
-estimated occupation probability of state \code{s} in the parent node.}
+at event time \eqn{t} by \eqn{p_s(t-)^{a_s}(1-p_s(t-))^{b_s}}, where
+\eqn{p_s(t-)} is the estimated occupation probability of state \code{s}
+in the parent node just before \eqn{t}.}
 
 \item{fh_weights_b}{Optional finite non-negative Fleming--Harrington
 b-exponents, with the same ordering and default as \code{fh_weights_a}.}

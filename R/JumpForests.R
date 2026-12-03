@@ -71,8 +71,9 @@
 #'   a-exponents, one for each state `1, ..., num_states`. `NULL` uses one for
 #'   every state. Only valid for multi-state trees with
 #'   `splitrule = "flemingharrington"`. A transition from state `s` is weighted
-#'   by \eqn{p_s(t)^{a_s}(1-p_s(t))^{b_s}}, where \eqn{p_s(t)} is the
-#'   estimated occupation probability of state `s` in the parent node.
+#'   at event time \eqn{t} by \eqn{p_s(t-)^{a_s}(1-p_s(t-))^{b_s}}, where
+#'   \eqn{p_s(t-)} is the estimated occupation probability of state `s`
+#'   in the parent node just before \eqn{t}.
 #' @param fh_weights_b Optional finite non-negative Fleming--Harrington
 #'   b-exponents, with the same ordering and default as `fh_weights_a`.
 #' @param initial_distribution Optional known initial distribution for
@@ -699,8 +700,9 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   a-exponents, one for each state `1, ..., num_states`. `NULL` uses one for
 #'   every state. Only valid for multi-state forests with
 #'   `splitrule = "flemingharrington"`. A transition from state `s` is weighted
-#'   by \eqn{p_s(t)^{a_s}(1-p_s(t))^{b_s}}, where \eqn{p_s(t)} is the
-#'   estimated occupation probability of state `s` in the parent node.
+#'   at event time \eqn{t} by \eqn{p_s(t-)^{a_s}(1-p_s(t-))^{b_s}}, where
+#'   \eqn{p_s(t-)} is the estimated occupation probability of state `s`
+#'   in the parent node just before \eqn{t}.
 #' @param fh_weights_b Optional finite non-negative Fleming--Harrington
 #'   b-exponents, with the same ordering and default as `fh_weights_a`.
 #' @param initial_distribution Optional known initial distribution for

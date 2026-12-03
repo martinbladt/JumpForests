@@ -1322,6 +1322,11 @@ double MultistateTree::petoPrentice(const vector<size_t>& num_jumps_daughter, co
     return PP > 0 ? PP : -1;
 }
 
+/*
+  Fleming--Harrington weights use the left limit p_s(t-) of the parent occupation probability, i.e. the previous grid row
+  (jumps are never mapped to grid index 0, so t >= 1). The weight is then predictable and the two-state model reduces to
+  the classical G^{a,b} statistic with weights S(t-)^a (1 - S(t-))^b
+*/
 double MultistateTree::flemingHarrington(const vector<size_t>& num_jumps_daughter, const vector<size_t>& num_at_risk_daughter) {
     long double FH = 0;
     for (size_t jump_id = 0; jump_id < response_data->valid_jumps.size(); ++jump_id) {
@@ -1337,7 +1342,7 @@ double MultistateTree::flemingHarrington(const vector<size_t>& num_jumps_daughte
                 continue;
             }
 
-            const double occupation_probability = clamp(parent_occupation_probs[t * num_states + jump.from_state], 0.0, 1.0);
+            const double occupation_probability = clamp(parent_occupation_probs[(t - 1) * num_states + jump.from_state], 0.0, 1.0);
             const long double log_weight = flemingHarringtonLogWeight(occupation_probability, (*fh_weights_a)[jump.from_state], (*fh_weights_b)[jump.from_state]);
             max_log_weight = max(max_log_weight, log_weight);
         }
@@ -1356,7 +1361,7 @@ double MultistateTree::flemingHarrington(const vector<size_t>& num_jumps_daughte
                 continue;
             }
 
-            const double occupation_probability = clamp(parent_occupation_probs[t * num_states + jump.from_state], 0.0, 1.0);
+            const double occupation_probability = clamp(parent_occupation_probs[(t - 1) * num_states + jump.from_state], 0.0, 1.0);
             const long double log_weight = flemingHarringtonLogWeight(occupation_probability, (*fh_weights_a)[jump.from_state], (*fh_weights_b)[jump.from_state]);
             if (!isfinite(log_weight)) {
                 continue;

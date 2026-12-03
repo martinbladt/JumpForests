@@ -141,8 +141,9 @@ manual_fh_root_threshold <- function(paths, feature, min_node_size, a, b) {
           next
         }
         fraction <- risk1 / risk
-        weight <- occupation[time_id, from]^a[from] *
-          (1 - occupation[time_id, from])^b[from]
+        # left limit p(t-): jumps never fall on the first (time-zero) row
+        weight <- occupation[time_id - 1L, from]^a[from] *
+          (1 - occupation[time_id - 1L, from])^b[from]
         sum_num <- sum_num + weight * (d1 - d * fraction)
         sum_den <- sum_den + weight^2 * d * fraction * (1 - fraction) *
           (risk - d) / (risk - 1)
@@ -275,6 +276,48 @@ logrank_tree <- jftree(
   splitrule = "logrank", min_node_size = 5, nsplits = 100, seed = 200
 )
 stopifnot(same_tree(zero_fh_tree, logrank_tree))
+
+# In the two-state model the FH weight p_1(t-)^a is the Kaplan--Meier left limit
+# S(t-)^a, i.e. the classical G^rho statistic of survival::survdiff(rho = a).
+# The root threshold must therefore maximise the survdiff chi-square. Heavily
+# tied event times make p(t-) and p(t) differ; for both settings below the
+# right-limit weight p(t)^a selects a different threshold (29 and 5).
+if (requireNamespace("survival", quietly = TRUE)) {
+  survdiff_cases <- list(
+    list(k = 7, q = 7, rho = 2, expected = 35),
+    list(k = 11, q = 5, rho = 1, expected = 33)
+  )
+  for (case in survdiff_cases) {
+    x <- as.numeric(seq_len(40L))
+    time <- 1 + (case$k * x) %% 3
+    status <- as.integer(x %% case$q != 0)
+    tied_paths <- lapply(seq_along(x), function(i) {
+      list(times = c(0, time[i]), states = c(1L, if (status[i] == 1L) 2L else 1L))
+    })
+    thresholds <- sort(unique(x))
+    chisq <- vapply(thresholds, function(threshold) {
+      group <- x > threshold
+      if (sum(group) < 5 || sum(!group) < 5) {
+        return(-1)
+      }
+      survival::survdiff(
+        survival::Surv(time, status) ~ group, rho = case$rho
+      )$chisq
+    }, 0)
+    stopifnot(
+      sum(chisq == max(chisq)) == 1L,
+      thresholds[which.max(chisq)] == case$expected
+    )
+    survdiff_tree <- jftree(
+      MM ~ x, tied_paths, data.frame(x = x),
+      splitrule = "flemingharrington", min_node_size = 5, nsplits = 100,
+      seed = 203, fh_weights_a = c(case$rho, 0), fh_weights_b = c(0, 0)
+    )
+    stopifnot(identical(
+      tree_table(survdiff_tree)$thresholds[[1]][1], case$expected
+    ))
+  }
+}
 
 # State 2 has no outgoing transition in this data. Changing only its exponents
 # must therefore leave every split unchanged, demonstrating source-state
