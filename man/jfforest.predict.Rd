@@ -27,7 +27,9 @@ estimated? For multi-state forests, returns out-of-bag estimates for
 training data and ordinary estimates for \code{new_data}. For survival forests,
 this applies when \code{new_data} is supplied. Defaults to \code{FALSE}; only
 valid for survival and multi-state forests. Estimates are averages of
-leaf Kaplan-Meier censoring survival probabilities.}
+leaf Kaplan-Meier censoring survival probabilities (for left-truncated
+data, of the leaf probabilities of being under observation over the trees
+in which they are available; see \code{\link[=jfforest]{jfforest()}}).}
 
 \item{compute_initial}{Should predicted initial distributions also be returned?
 With left truncation, a leaf without observations entering at time zero

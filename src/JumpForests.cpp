@@ -225,6 +225,49 @@ void ensureObservationCurvesAvailable(bool available, const string& what) {
   }
 }
 
+/*
+  The survival Brier and Kullback-Leibler scores weight every observation by the inverse of its estimated probability
+  of being observed. With left truncation (Surv(entry, time, status)), the probability of being under observation,
+  P(L <= t < R | x), is estimated through the product-limit estimator of the survival time, which starts at time zero
+  and therefore needs observations entering at time zero in the estimation sample of a tree (without truncation every
+  observation does). The C-index needs no weights and is always available
+*/
+bool survivalScoresAvailable(const Data& data, const SurvivalTree& tree) {
+  return !data.isLeftTruncated() || (data.getNumberOfZeroEntries() > 0 && tree.censoringCurvesAvailable());
+}
+
+bool survivalScoresAvailable(const Data& data, const SurvivalForest& forest) {
+  if (!data.isLeftTruncated()) {
+    return true;
+  }
+  if (data.getNumberOfZeroEntries() == 0) {
+    return false;
+  }
+  for (const unique_ptr<Tree>& tree : forest.getTrees()) {
+    if (static_cast<const SurvivalTree*>(tree.get())->censoringCurvesAvailable()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void saveUnavailableSurvivalScores(List& model) {
+  model["bs"] = R_NilValue;
+  model["kl"] = R_NilValue;
+  model["ibs"] = NA_REAL;
+  model["ibs.normalised"] = NA_REAL;
+  model["ikl"] = NA_REAL;
+  model["ikl.normalised"] = NA_REAL;
+}
+
+void ensureSurvivalScoresAvailable(bool available, const string& what) {
+  if (!available) {
+    throw runtime_error(what + " are unavailable: no estimation sample of the tree(s) contains an observation entering "
+                        "at time zero, so the probability of being under observation of left-truncated data cannot be "
+                        "estimated");
+  }
+}
+
 // the occupation probabilities used by the errors need an initial distribution for every observation
 void ensureFiniteOccupationProbabilities(const vector<double>& occupation_probabilities) {
   for (double probability : occupation_probabilities) {
@@ -509,7 +552,8 @@ List JFCppTree(unsigned int tree_type, DataFrame df, unsigned int mtry, unsigned
     vector<double> times = as<vector<double>>(df[response_indices_cpp[0]]);
     vector<double> ind = as<vector<double>>(df[response_indices_cpp[1]]);
     vector<double> unique_event_times = uniqueValues(times);
-    vector<double> censoring_times = unique_event_times;
+    // the censoring grid also contains time zero and the entry times of left-truncated data
+    vector<double> censoring_times = survivalCensoringTimes(*data);
 
     // if the user has specified a number of event times, thin the vector of unique event times
     if (num_event_times > 0) {
@@ -554,9 +598,13 @@ List JFCppTree(unsigned int tree_type, DataFrame df, unsigned int mtry, unsigned
     result["num.deaths"] = vector_sum(ind);
     result["tree.type"] = "Survival";
     result["unique.event.times"] = unique_event_times_R;
+    result["left.truncation"] = data->isLeftTruncated();
+    result["num.zero.entries"] = static_cast<double>(data->getNumberOfZeroEntries());
     result["Tree"] = survival_tree;                 // add the tree (as a pointer, only to be used for prediction in C++)
     JFCppTreePredict(result);                       // compute and save predictions on the data
-    JFCppTreeErrorSurvival(result, times, ind, true_unique_event_times, true_response_event_time_ids);     // compute and save error estimate
+    // compute and save error estimate (the scores are unavailable for left-truncated data without entries at time zero)
+    JFCppTreeErrorSurvival(result, times, ind, true_unique_event_times, true_response_event_time_ids,
+                           survivalEntryTimes(*data), survivalScoresAvailable(*data, *tree));
 
     // save information about the tree itself
     result["num.nodes"] = tree->getNumberOfNodes();
@@ -1039,15 +1087,22 @@ void JFCppTreeErrorClassification(List& JFTree, const vector<double>& response) 
 
 // Survival
 
-void JFCppTreeErrorSurvival(List& JFTree, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids) {
+// entry_times is empty without left truncation, and the scores are only computed if available
+void JFCppTreeErrorSurvival(List& JFTree, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times,
+                            const vector<size_t>& response_event_time_ids, const vector<double>& entry_times, bool scores_available) {
   // first compute Harrell's C-index
   const vector<double>& outcomes = computeOutcomes(JFTree["predictions"]);
   JFTree["outcomes"] = outcomes;
-  JFTree["C.error"] = 1 - computeConcordanceIndex(outcomes, times, ind);
+  JFTree["C.error"] = 1 - computeConcordanceIndex(outcomes, times, ind, entry_times);
+  if (!scores_available) {
+    saveUnavailableSurvivalScores(JFTree);
+    return;
+  }
 
   // now compute Brier score
   vector<double> censoring_times = as<vector<double>>(JFTree["censoring.times"]);
-  vector<double> IPCW_weights = computeIPCW(ind, unique_event_times, response_event_time_ids, JFTree["censoring.full"], times, {}, censoring_times);
+  vector<double> IPCW_weights = computeIPCW(ind, unique_event_times, response_event_time_ids, JFTree["censoring.full"], times, {},
+                                            censoring_times, {}, entry_times);
   vector<double> brier = computeBrierScore(times, IPCW_weights, unique_event_times, JFTree["predictions.km"]);
   vector<double> kl = computeKLScore(times, IPCW_weights, unique_event_times, JFTree["predictions.km"]);
   pair<double, double> ibs = computeIntegratedScore(brier, unique_event_times);
@@ -1133,15 +1188,29 @@ List JFCppTreeError(const List& JFTree, DataFrame df, NumericVector feature_indi
     // fetch data
     vector<double> times = new_data.get_y_col(0);
     vector<double> ind = new_data.get_y_col(1);
+    vector<double> entry_times = survivalEntryTimes(new_data);
 
     // compute Harrell's C-index error
     const vector<double>& outcomes = computeOutcomes(predictions_final, num_true_event_times);
-    double c_index = computeConcordanceIndex(outcomes, times, ind);
+    double c_index = computeConcordanceIndex(outcomes, times, ind, entry_times);
     List result = List::create(Named("C.error") = 1 - c_index);
+
+    /*
+      the scores weight the new observations by the probabilities of being under observation estimated from the
+      training data, which are unavailable for left-truncated training data without entries at time zero
+    */
+    if (!survivalScoresAvailable(*tree->getData(), *tree)) {
+      result["IBS.error"] = NA_REAL;
+      result["normalised.IBS.error"] = NA_REAL;
+      result["IKL.error"] = NA_REAL;
+      result["normalised.IKL.error"] = NA_REAL;
+      return result;
+    }
 
     // compute the Brier score
     vector<size_t> response_event_time_ids_new_data = computeResponseEventTimeIDs(unique_event_times, times);   // have to compute the ids from scratch
-    vector<double> IPCW_weights = computeIPCWCpp(times, ind, unique_event_times, response_event_time_ids_new_data, predictions.second, {}, {}, tree->getCensoringTimes());
+    vector<double> IPCW_weights = computeIPCWCpp(times, ind, unique_event_times, response_event_time_ids_new_data, predictions.second, {}, {},
+                                                 tree->getCensoringTimes(), {}, entry_times);
     vector<double> km_pred = KaplanMeier(predictions_final, times.size());
 
     // compute Brier score and integrated Brier score (IBS) and normalised IBS
@@ -1298,7 +1367,8 @@ List JFCppForest(unsigned int tree_type, DataFrame df, unsigned int mtry, unsign
     vector<double> times = as<vector<double>>(df[response_indices_cpp[0]]);
     vector<double> ind = as<vector<double>>(df[response_indices_cpp[1]]);
     vector<double> unique_event_times = uniqueValues(times);
-    vector<double> censoring_times = unique_event_times;
+    // the censoring grid also contains time zero and the entry times of left-truncated data
+    vector<double> censoring_times = survivalCensoringTimes(*data);
 
     // if the user has specified a number of event times, thin the vector of unique event times
     if (num_event_times > 0) {
@@ -1329,11 +1399,15 @@ List JFCppForest(unsigned int tree_type, DataFrame df, unsigned int mtry, unsign
     result["tree.type"] = "Survival";
     result["num.trees"] = ntrees;
     result["unique.event.times"] = unique_event_times_R;
+    result["left.truncation"] = data->isLeftTruncated();
+    result["num.zero.entries"] = static_cast<double>(data->getNumberOfZeroEntries());
     result["Forest"] = survival_forest;           // add the forest as a pointer, only to be used for prediction
 
     if (save_predictions) {
       JFCppForestPredict(result);
-      JFCppForestErrorSurvival(result, times, ind, true_unique_event_times, true_response_event_time_ids); // compute and save error result
+      // compute and save error result (the scores are unavailable for left-truncated data without entries at time zero)
+      JFCppForestErrorSurvival(result, times, ind, true_unique_event_times, true_response_event_time_ids,
+                               survivalEntryTimes(*data), survivalScoresAvailable(*data, *forest));
     } else {
       result["predictions"] = R_NilValue;
       result["oob.predictions"] = R_NilValue;
@@ -1894,16 +1968,22 @@ void JFCppForestErrorClassification(List& JFForest, const vector<double>& respon
 
 // Survival
 
-void JFCppForestErrorSurvival(List& JFForest, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids) {
+// entry_times is empty without left truncation, and the scores are only computed if available
+void JFCppForestErrorSurvival(List& JFForest, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times,
+                              const vector<size_t>& response_event_time_ids, const vector<double>& entry_times, bool scores_available) {
   // first compute Harrell's C-index
   const vector<double>& outcomes = computeOutcomes(JFForest["oob.predictions"]);
   JFForest["outcomes.oob"] = outcomes;
-  JFForest["C.error"] = 1 - computeConcordanceIndex(outcomes, times, ind);
+  JFForest["C.error"] = 1 - computeConcordanceIndex(outcomes, times, ind, entry_times);
+  if (!scores_available) {
+    saveUnavailableSurvivalScores(JFForest);
+    return;
+  }
 
   // compute IPCW weights and the censoring Kaplan-Meier estimators
   vector<double> censoring_before_event = as<vector<double>>(JFForest["censoring.before.event"]);
   vector<double> IPCW_weights = computeIPCW(ind, unique_event_times, response_event_time_ids,
-    JFForest["censoring.oob"], times, {}, {}, censoring_before_event);
+    JFForest["censoring.oob"], times, {}, {}, censoring_before_event, entry_times);
   const NumericMatrix& censoring_km = KaplanMeier(as<NumericMatrix>(JFForest["oob.predictions"]));
 
   // compute Brier score and integrated Brier score
@@ -1927,19 +2007,33 @@ void JFCppForestErrorSurvival(List& JFForest, const vector<double>& times, const
 // [[Rcpp::export]]
 List JFCppForestErrorSurvivalExternal(List& JFForest) {
   SurvivalForest* forest = ((XPtr<SurvivalForest>) JFForest["Forest"]).get();
-  const vector<double>& times = forest->getData()->get_y_col(0);
-  const vector<double>& ind = forest->getData()->get_y_col(1);
+  const Data& data = *forest->getData();
+  const vector<double>& times = data.get_y_col(0);
+  const vector<double>& ind = data.get_y_col(1);
+  const vector<double> entry_times = survivalEntryTimes(data);
   vector<double> unique_event_times = eventTimesAtIDs(forest->getEventTimes(), forest->getTrueEventTimeIDs());
   vector<size_t> response_event_time_ids = computeResponseEventTimeIDs(unique_event_times, times);
 
   // first compute Harrell's C-index
   const vector<double>& outcomes = computeOutcomes(JFForest["oob.predictions"]);
   JFForest["outcomes.oob"] = outcomes;
+  double c_error = 1 - computeConcordanceIndex(outcomes, times, ind, entry_times);
+
+  // the scores are unavailable for left-truncated data without entries at time zero (the C-index is available)
+  if (!survivalScoresAvailable(data, *forest)) {
+    return List::create(
+      Named("C.error") = c_error,
+      Named("IBS.error") = NA_REAL,
+      Named("normalised.IBS.error") = NA_REAL,
+      Named("KL.error") = NA_REAL,
+      Named("normalised.KL.error") = NA_REAL
+    );
+  }
 
   // now compute IPCW weights and Kaplan-Meier estimator for the censoring distribution
   vector<double> censoring_before_event = as<vector<double>>(JFForest["censoring.before.event"]);
   vector<double> IPCW_weights = computeIPCW(ind, unique_event_times, response_event_time_ids,
-    JFForest["censoring.oob"], times, {}, {}, censoring_before_event);
+    JFForest["censoring.oob"], times, {}, {}, censoring_before_event, entry_times);
   const NumericMatrix& censoring_km = KaplanMeier(as<NumericMatrix>(JFForest["oob.predictions"]));
 
   // compute Brier score and integrated Brier score
@@ -1951,7 +2045,6 @@ List JFCppForestErrorSurvivalExternal(List& JFForest) {
   pair<double, double> ikl = computeIntegratedScore(kl, unique_event_times);
 
   // create and return list of errors
-  double c_error = 1 - computeConcordanceIndex(outcomes, times, ind);
   List result = List::create(
     Named("C.error") = c_error,
     Named("IBS.error") = ibs.first,
@@ -2050,6 +2143,7 @@ List JFCppForestError(const List& JFForest, DataFrame df, NumericVector feature_
     // fetch data
     const vector<double>& times = new_data.get_y_col(0);
     const vector<double>& ind = new_data.get_y_col(1);
+    const vector<double> entry_times = survivalEntryTimes(new_data);
     const vector<vector<double>>& predictions = forest->computePredictions(new_data, true, &times);
 
     // truncate the predictions to only include non-censored times
@@ -2058,13 +2152,25 @@ List JFCppForestError(const List& JFForest, DataFrame df, NumericVector feature_
 
     // compute Harrell's C-index error
     const vector<double>& outcomes = computeOutcomes(predictions_final, num_true_event_times);
-    List result = List::create(Named("C.error") = 1 - computeConcordanceIndex(outcomes, times, ind));
+    List result = List::create(Named("C.error") = 1 - computeConcordanceIndex(outcomes, times, ind, entry_times));
+
+    /*
+      the scores weight the new observations by the probabilities of being under observation estimated from the
+      training data, which are unavailable for left-truncated training data without entries at time zero
+    */
+    if (!survivalScoresAvailable(*forest->getData(), *forest)) {
+      result["IBS.error"] = NA_REAL;
+      result["normalised.IBS.error"] = NA_REAL;
+      result["IKL.error"] = NA_REAL;
+      result["normalised.IKL.error"] = NA_REAL;
+      return result;
+    }
 
     // compute the response event time ids based on the new data, the IPCW weights and the Kaplan-Meier
     // estimators of the predictions
     vector<size_t> response_event_time_ids_new_data = computeResponseEventTimeIDs(unique_event_times, times);
     vector<double> IPCW_weights = computeIPCWCpp(times, ind, unique_event_times,
-      response_event_time_ids_new_data, censoring_final, {}, {}, {}, predictions[2]);
+      response_event_time_ids_new_data, censoring_final, {}, {}, {}, predictions[2], entry_times);
     vector<double> km_pred = KaplanMeier(predictions_final, times.size());
 
     // now compute the Brier score and integrated Brier score
@@ -2184,6 +2290,14 @@ double JFCppForestVIMPFeature(const List& JFForest, CharacterVector feature_name
     vector<string> valid_loss_functions = {"brier", "concordance", "kl"};
     if (find(valid_loss_functions.begin(), valid_loss_functions.end(), loss_cpp) == valid_loss_functions.end()) {
       throw runtime_error("Invalid loss function, please choose between 'brier', 'concordance', or 'kl'");
+    }
+
+    // the probability scores of left-truncated data need the probabilities of being under observation
+    if (loss_cpp != "concordance" && forest->getData()->isLeftTruncated()) {
+      if (!forest->predictionsSaved()) {
+        forest->computePredictionsCensoring();
+      }
+      ensureSurvivalScoresAvailable(survivalScoresAvailable(*forest->getData(), *forest), "Variable importance measures");
     }
     
     if (method_cpp == "permute") {

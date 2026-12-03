@@ -14,9 +14,10 @@ Functions for survival trees
 // estimation_indices are only used for honest trees
 SurvivalTree::SurvivalTree(shared_ptr<vector<double>> unique_event_times, shared_ptr<vector<size_t>> response_event_time_ids, shared_ptr<vector<size_t>> true_event_time_ids,
                            vector<size_t> subset_indices, bool save_predictions, vector<size_t> estimation_indices,
-                           shared_ptr<vector<double>> censoring_times, shared_ptr<vector<size_t>> removal_time_ids) :
+                           shared_ptr<vector<double>> censoring_times, shared_ptr<vector<size_t>> removal_time_ids,
+                           shared_ptr<const SurvivalEntryPositions> entry_positions) :
     unique_event_times {unique_event_times}, true_event_time_ids {true_event_time_ids}, response_event_time_ids {response_event_time_ids},
-    removal_time_ids {removal_time_ids}, save_predictions {save_predictions} {
+    removal_time_ids {removal_time_ids}, save_predictions {save_predictions}, entry_positions {std::move(entry_positions)} {
         this->node_sizes.push_back(subset_indices.size());
         this->node_obs.push_back(std::move(subset_indices));
         this->holdout_node_obs.push_back(std::move(estimation_indices));
@@ -27,6 +28,56 @@ SurvivalTree::SurvivalTree(shared_ptr<vector<double>> unique_event_times, shared
         // initialise the vector of deaths and individuals at risk
         this->num_deaths.resize(num_unique_event_times);
         this->num_at_risk.resize(num_unique_event_times);
+}
+
+// left truncation: grids and positions of the data (see the declarations)
+//--------------------------------------------------------------------------------------
+
+vector<double> survivalCensoringTimes(const Data& data) {
+    vector<double> times = data.get_y_col(0);
+    if (data.isLeftTruncated()) {
+        // the probability of being under observation starts at time zero and increases at the entry times
+        times.reserve(times.size() + data.getNumberOfObs() + 1);
+        times.push_back(0);
+        for (size_t i = 0; i < data.getNumberOfObs(); ++i) {
+            if (data.getSurvivalEntryTime(i) > 0) {
+                times.push_back(data.getSurvivalEntryTime(i));
+            }
+        }
+    }
+    return uniqueValues(std::move(times));
+}
+
+vector<double> survivalEntryTimes(const Data& data) {
+    return data.isLeftTruncated() ? data.get_y_col(2) : vector<double>();
+}
+
+SurvivalEntryPositions::SurvivalEntryPositions(const Data& data, const vector<double>& unique_event_times,
+                                               const vector<size_t>& response_event_time_ids,
+                                               const vector<double>& censoring_times) {
+    const size_t num_obs = data.getNumberOfObs();
+    entry_event_ids.assign(num_obs, 0);
+    censoring_entry_ids.assign(num_obs, 0);
+    censoring_endpoint_ids.resize(num_obs);
+    censoring_states.resize(num_obs);
+    for (size_t i = 0; i < num_obs; ++i) {
+        const double entry_time = data.getSurvivalEntryTime(i);
+        const bool death = data.get_y(i, 1) == 1;
+        if (entry_time > 0) {
+            size_t entry_id = static_cast<size_t>(
+                upper_bound(unique_event_times.begin(), unique_event_times.end(), entry_time) - unique_event_times.begin());
+            // a death is counted at the first grid time at or after it, at which the observation must be at risk
+            if (death) {
+                entry_id = min(entry_id, response_event_time_ids[i]);
+            }
+            entry_event_ids[i] = entry_id;
+            censoring_entry_ids[i] = static_cast<size_t>(
+                upper_bound(censoring_times.begin(), censoring_times.end(), entry_time) - censoring_times.begin());
+        }
+        censoring_endpoint_ids[i] = static_cast<size_t>(
+            lower_bound(censoring_times.begin(), censoring_times.end(), data.get_y(i, 0)) - censoring_times.begin());
+        censoring_states[i] = death ? 0 : 1;
+    }
 }
 
 // functions for growing survival trees
@@ -80,10 +131,35 @@ void SurvivalTree::prepareSurvivalData() {
         removal_time_ids = make_shared<vector<size_t>>(
           computeRemovalTimeIDs(*data, *unique_event_times, *response_event_time_ids));
     }
+
+    // left truncation: the entry positions (computed here for a standalone tree) and the root's missing fallback curve
+    if (!survival_data_prepared) {
+        delayed_entry = data->isLeftTruncated();
+        if (delayed_entry) {
+            if (entry_positions == nullptr) {
+                entry_positions = make_shared<const SurvivalEntryPositions>(
+                    *data, *unique_event_times, *response_event_time_ids, *censoring_times);
+            }
+            inherited_observation_curves.assign(1, nullptr);
+        }
+        survival_data_prepared = true;
+    }
 }
 
-// computes the number of deaths and the number at risk in each event time
-// for the observations given by indices
+// whether some of the given observations enter at time zero
+bool SurvivalTree::hasZeroEntry(const vector<size_t>& indices) const {
+    for (size_t i : indices) {
+        if (data->getSurvivalEntryTime(i) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+  computes the number of deaths and the number at risk in each event time for the observations given by indices. An
+  observation is at risk from its entry position (zero without left truncation) until its removal position
+*/
 void SurvivalTree::computeSurvivalQuantities(const vector<size_t>& indices, vector<size_t>& deaths, vector<size_t>& at_risk) {
     deaths.assign(num_unique_event_times, 0);
     at_risk.assign(num_unique_event_times, 0);
@@ -91,6 +167,9 @@ void SurvivalTree::computeSurvivalQuantities(const vector<size_t>& indices, vect
     // keeps track of how many individuals are removed from the at risk set at each unique event time
     // the last element is for observations which remain at risk throughout the event-time grid
     num_removed.assign(num_unique_event_times + 1, 0);
+    if (delayed_entry) {
+        num_entered.assign(num_unique_event_times + 1, 0);
+    }
 
     for (size_t i : indices) {
         if (data->get_y(i, 1) == 1) {
@@ -98,13 +177,29 @@ void SurvivalTree::computeSurvivalQuantities(const vector<size_t>& indices, vect
             ++deaths[event_time_id];
         }
         ++num_removed[(*removal_time_ids)[i]];
+        if (delayed_entry) {
+            ++num_entered[entry_positions->entry_event_ids[i]];
+        }
     }
 
-    // can now compute the at risk vector residually using the number of removed individuals
-    size_t current_num_at_risk = indices.size();
+    if (!delayed_entry) {
+        // can now compute the at risk vector residually using the number of removed individuals
+        size_t current_num_at_risk = indices.size();
+        for (size_t t = 0; t < num_unique_event_times; ++t) {
+            current_num_at_risk -= num_removed[t];
+            at_risk[t] = current_num_at_risk;
+        }
+        return;
+    }
+
+    // with delayed entry, entries join the risk set before removals leave it (an observation never enters after it left)
+    size_t current_num_at_risk = 0;
+    num_entries = 0;
     for (size_t t = 0; t < num_unique_event_times; ++t) {
+        current_num_at_risk += num_entered[t];
         current_num_at_risk -= num_removed[t];
         at_risk[t] = current_num_at_risk;
+        num_entries += num_entered[t];
     }
 }
 
@@ -115,6 +210,9 @@ void SurvivalTree::computeSurvivalQuantitiesDaughter(size_t node_index, size_t f
     num_removed_right.assign(nsplits_final * removal_stride, 0);
     num_deaths_right.assign(nsplits_final * num_unique_event_times, 0);
     num_at_risk_right.assign(nsplits_final * num_unique_event_times, 0);
+    if (delayed_entry) {
+        num_entered_right.assign(nsplits_final * removal_stride, 0);
+    }
 
     // first place each observation at the last split point where it belongs to the right node
     const vector<size_t>& current_node_obs = node_obs[node_index];
@@ -128,6 +226,9 @@ void SurvivalTree::computeSurvivalQuantitiesDaughter(size_t node_index, size_t f
             ++num_removed_right[split_id * removal_stride + (*removal_time_ids)[i]];
             if (data->get_y(i, 1) == 1) {
                 ++num_deaths_right[split_id * num_unique_event_times + (*response_event_time_ids)[i]];
+            }
+            if (delayed_entry) {
+                ++num_entered_right[split_id * removal_stride + entry_positions->entry_event_ids[i]];
             }
         }
     }
@@ -146,24 +247,39 @@ void SurvivalTree::computeSurvivalQuantitiesDaughter(size_t node_index, size_t f
         for (size_t t = 0; t < removal_stride; ++t) {
             num_removed_right[previous_index + t] += num_removed_right[index + t];
         }
+        if (delayed_entry) {
+            for (size_t t = 0; t < removal_stride; ++t) {
+                num_entered_right[previous_index + t] += num_entered_right[index + t];
+            }
+        }
     }
 
-    // compute number at risk in the right node
+    // compute number at risk in the right node (with delayed entry, entries join before removals leave)
     for (size_t s = 0; s < nsplits_final; ++s) {
-        size_t current_num_at_risk = num_obs_right[s];
-        for (size_t t = 0; t < num_unique_event_times; ++t) {
-            current_num_at_risk -= num_removed_right[s * removal_stride + t];
-            num_at_risk_right[s * num_unique_event_times + t] = current_num_at_risk;
+        if (!delayed_entry) {
+            size_t current_num_at_risk = num_obs_right[s];
+            for (size_t t = 0; t < num_unique_event_times; ++t) {
+                current_num_at_risk -= num_removed_right[s * removal_stride + t];
+                num_at_risk_right[s * num_unique_event_times + t] = current_num_at_risk;
+            }
+        } else {
+            size_t current_num_at_risk = 0;
+            for (size_t t = 0; t < num_unique_event_times; ++t) {
+                current_num_at_risk += num_entered_right[s * removal_stride + t];
+                current_num_at_risk -= num_removed_right[s * removal_stride + t];
+                num_at_risk_right[s * num_unique_event_times + t] = current_num_at_risk;
+            }
         }
     }
 }
 
-double SurvivalTree::computeSplitValue(const vector<size_t>& deaths_daughter, const vector<size_t>& at_risk_daughter, size_t split_id) {
+double SurvivalTree::computeSplitValue(const vector<size_t>& deaths_daughter, const vector<size_t>& at_risk_daughter, size_t split_id,
+                                       size_t daughter_entries) {
     switch (splitrule_id) {
         case SurvivalSplitRule::LogRank:
             return logRank(num_deaths, num_at_risk, deaths_daughter, at_risk_daughter, split_id);
         case SurvivalSplitRule::Conserve:
-            return conserve(num_deaths, num_at_risk, deaths_daughter, at_risk_daughter, split_id);
+            return conserve(num_deaths, num_at_risk, deaths_daughter, at_risk_daughter, split_id, daughter_entries);
         case SurvivalSplitRule::ApproxLogRank:
             return approxLogRank(num_deaths, num_at_risk, deaths_daughter, at_risk_daughter, split_id);
     }
@@ -193,7 +309,15 @@ void SurvivalTree::bestSplitContinuous(size_t node_index, size_t feature, double
             continue;
         }
 
-        double split_val = computeSplitValue(num_deaths_right, num_at_risk_right, i);
+        // with left truncation, "conserve" weights the daughters by the numbers of observations entering their risk sets
+        size_t daughter_entries = 0;
+        if (delayed_entry && splitrule_id == SurvivalSplitRule::Conserve) {
+            for (size_t t = 0; t < num_unique_event_times; ++t) {
+                daughter_entries += num_entered_right[i * (num_unique_event_times + 1) + t];
+            }
+        }
+
+        double split_val = computeSplitValue(num_deaths_right, num_at_risk_right, i, daughter_entries);
         if (split_val > best_split_val) {
             best_split_val = split_val;
             best_feature = feature;
@@ -226,6 +350,7 @@ void SurvivalTree::bestSplitCategorical(size_t node_index, size_t feature, doubl
     vector<size_t> category_removed(num_feature_values * removal_stride, 0);
     vector<size_t> category_deaths(num_feature_values * num_unique_event_times, 0);
     vector<size_t> category_at_risk(num_feature_values * num_unique_event_times, 0);
+    vector<size_t> category_entered(delayed_entry ? num_feature_values * removal_stride : 0, 0);
     for (size_t obs_id : current_node_obs) {
         double feature_value = data->get_x(obs_id, feature);
         // missing feature values are sent to the right daughter during prediction
@@ -236,14 +361,29 @@ void SurvivalTree::bestSplitCategorical(size_t node_index, size_t feature, doubl
             if (data->get_y(obs_id, 1) == 1) {
                 ++category_deaths[category * num_unique_event_times + (*response_event_time_ids)[obs_id]];
             }
+            if (delayed_entry) {
+                ++category_entered[category * removal_stride + entry_positions->entry_event_ids[obs_id]];
+            }
         }
     }
 
+    // with delayed entry, entries join the risk set before removals leave it
+    vector<size_t> category_entries(delayed_entry ? num_feature_values : 0, 0);
     for (size_t category = 0; category < num_feature_values; ++category) {
-        size_t current_num_at_risk = category_counts[category];
-        for (size_t t = 0; t < num_unique_event_times; ++t) {
-            current_num_at_risk -= category_removed[category * removal_stride + t];
-            category_at_risk[category * num_unique_event_times + t] = current_num_at_risk;
+        if (!delayed_entry) {
+            size_t current_num_at_risk = category_counts[category];
+            for (size_t t = 0; t < num_unique_event_times; ++t) {
+                current_num_at_risk -= category_removed[category * removal_stride + t];
+                category_at_risk[category * num_unique_event_times + t] = current_num_at_risk;
+            }
+        } else {
+            size_t current_num_at_risk = 0;
+            for (size_t t = 0; t < num_unique_event_times; ++t) {
+                current_num_at_risk += category_entered[category * removal_stride + t];
+                current_num_at_risk -= category_removed[category * removal_stride + t];
+                category_at_risk[category * num_unique_event_times + t] = current_num_at_risk;
+                category_entries[category] += category_entered[category * removal_stride + t];
+            }
         }
     }
 
@@ -253,11 +393,15 @@ void SurvivalTree::bestSplitCategorical(size_t node_index, size_t feature, doubl
     // consider each partition (bitmask)
     for (const auto& mask : partition_masks) {
         size_t num_obs_left = 0;
+        size_t num_entries_left = 0;
         fill(num_deaths_left.begin(), num_deaths_left.end(), 0);
         fill(num_at_risk_left.begin(), num_at_risk_left.end(), 0);
         for (size_t category = 0; category < num_feature_values; ++category) {
             if (category < 63 && ((mask >> category) & 1)) {
                 num_obs_left += category_counts[category];
+                if (delayed_entry) {
+                    num_entries_left += category_entries[category];
+                }
                 size_t index = category * num_unique_event_times;
                 for (size_t t = 0; t < num_unique_event_times; ++t) {
                     num_deaths_left[t] += category_deaths[index + t];
@@ -271,7 +415,7 @@ void SurvivalTree::bestSplitCategorical(size_t node_index, size_t feature, doubl
             continue;
         }
 
-        double split_val = computeSplitValue(num_deaths_left, num_at_risk_left);
+        double split_val = computeSplitValue(num_deaths_left, num_at_risk_left, 0, num_entries_left);
 
         if (split_val > best_split_val) {
             best_split_val = split_val;
@@ -426,6 +570,31 @@ bool SurvivalTree::createSplit(size_t node_index) {
         }
     }
     
+    /*
+      with left truncation, the observation-probability curve of a leaf needs entries at time zero in its estimation
+      sample. A daughter without them (and therefore every node below it) uses the curve of the nearest ancestor with
+      such entries, which is this node if its own estimation sample has some. The curve is only computed when needed
+    */
+    if (delayed_entry) {
+        const vector<size_t>& parent_estimation = honest ? holdout_node_obs[node_index] : current_node_obs;
+        const bool left_has_zero_entries = hasZeroEntry(honest ? holdout_left_indices : best_left_indices);
+        const bool right_has_zero_entries = hasZeroEntry(honest ? holdout_right_indices : best_right_indices);
+        shared_ptr<const vector<double>> parent_curve;
+        if (!left_has_zero_entries || !right_has_zero_entries) {
+            if (hasZeroEntry(parent_estimation)) {
+                bool parent_has_zero_entries = false;
+                parent_curve = make_shared<const vector<double>>(observationProbabilityCurve(
+                    num_censoring_times, parent_estimation, entry_positions->censoring_entry_ids,
+                    entry_positions->censoring_endpoint_ids, entry_positions->censoring_states, parent_has_zero_entries));
+            } else {
+                parent_curve = inherited_observation_curves[node_index];
+            }
+        }
+        inherited_observation_curves.push_back(left_has_zero_entries ? nullptr : parent_curve);
+        inherited_observation_curves.push_back(right_has_zero_entries ? nullptr : parent_curve);
+        inherited_observation_curves[node_index].reset();   // an internal node never needs its own fallback again
+    }
+
     // a best split was found, update the tree
     node_sizes.push_back(best_left_indices.size());
     node_sizes.push_back(best_right_indices.size());
@@ -488,11 +657,40 @@ void SurvivalTree::prepareSurvivalProbabilities() {
     }
 }
 
+/*
+  The censoring curve of a leaf with estimation sample indices on the censoring grid: the Kaplan-Meier estimator of the
+  censoring distribution, or for left-truncated data the estimated probability of being under observation,
+  H(t) = P(L <= t < R), which reduces to the former without truncation. A leaf without entries at time zero uses the
+  curve of its nearest ancestor with such entries, and the curve is unavailable (NaN) without such an ancestor
+*/
+vector<double> SurvivalTree::censoringCurve(const vector<size_t>& indices, size_t node_index) const {
+    if (!delayed_entry) {
+        return computeCensoringKMFromEndpoints(data->get_y_col_ptr(0), data->get_y_col_ptr(1), *censoring_times, indices);
+    }
+    if (entry_positions == nullptr) {
+        throw runtime_error("The positions of the left-truncated training data are no longer available");
+    }
+    bool has_zero_entries = false;
+    vector<double> curve = observationProbabilityCurve(num_censoring_times, indices, entry_positions->censoring_entry_ids,
+                                                       entry_positions->censoring_endpoint_ids,
+                                                       entry_positions->censoring_states, has_zero_entries);
+    if (!has_zero_entries) {
+        const shared_ptr<const vector<double>> fallback = node_index < inherited_observation_curves.size() ?
+            inherited_observation_curves[node_index] : nullptr;
+        if (fallback != nullptr) {
+            curve = *fallback;
+        } else {
+            curve.assign(num_censoring_times, numeric_limits<double>::quiet_NaN());
+        }
+    }
+    return curve;
+}
+
 // computes the Kaplan-Meier estimator for the censoring distribution in node node_index
 void SurvivalTree::computeCensoringKM(size_t node_index) {
     const vector<size_t>& indices = honest ? holdout_node_obs[node_index] : node_obs[node_index];
 
-    vector<double> KM_full = computeCensoringKMFromEndpoints(data->get_y_col_ptr(0), data->get_y_col_ptr(1), *censoring_times, indices);
+    vector<double> KM_full = censoringCurve(indices, node_index);
     vector<double> KM_event = selectCensoringAtTimes(KM_full, *censoring_times, *unique_event_times, 1);
     this->KM_censoring_full.push_back(std::move(KM_full));
     this->KM_censoring.push_back(std::move(KM_event));
@@ -500,9 +698,18 @@ void SurvivalTree::computeCensoringKM(size_t node_index) {
 
 // computes the Kaplan-Meier estimator for the censoring distribution in the node given by node_index based on the training data given by indices
 void SurvivalTree::computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index) {
-    vector<double> KM_full = computeCensoringKMFromEndpoints(data->get_y_col_ptr(0), data->get_y_col_ptr(1), *censoring_times, indices);
+    vector<double> KM_full = censoringCurve(indices, node_index);
     this->KM_censoring[node_index] = selectCensoringAtTimes(KM_full, *censoring_times, *unique_event_times, 1);
     this->KM_censoring_full[node_index] = std::move(KM_full);
+}
+
+bool SurvivalTree::censoringCurvesAvailable() const {
+    for (const vector<double>& curve : KM_censoring_full) {
+        if (!curve.empty()) {
+            return !std::isnan(curve[0]);
+        }
+    }
+    return false;
 }
 
 // computes censoring estimators after fitting from the same estimation sample used by eager fitting
@@ -520,7 +727,10 @@ void SurvivalTree::computeCensoringKMLazy() {
             computeCensoringKMExternal(leaf_groups[node_id], node_id);
         }
     }
+    // once the leaf estimators exist, neither the estimation sample nor the left-truncation positions are needed again
     vector<size_t>().swap(censoring_indices);
+    entry_positions.reset();
+    vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
 }
 
 // splitting rules for survival trees
@@ -542,6 +752,10 @@ double SurvivalTree::logRank(const vector<size_t>& num_deaths, const vector<size
 
         // prevent division by zero in the log-rank test
         if (Y < 2 || Y1 < 1) {
+            // with delayed entry, the risk sets can be replenished later, so an unusable time is skipped
+            if (delayed_entry) {
+                continue;
+            }
             break;  // since the event times are ordered, all subsequent numbers at risk will also be too small
         }
         if (d > 0) {
@@ -559,8 +773,13 @@ double SurvivalTree::logRank(const vector<size_t>& num_deaths, const vector<size
     }
 }
 
+/*
+  daughter_entries is only used with delayed entry: the daughters are then weighted by the numbers of observations
+  entering their risk sets instead of their time-zero risk sets, and a risk set can grow between two event times, hence
+  the absolute differences (as for multi-state models)
+*/
 double SurvivalTree::conserve(const vector<size_t>& num_deaths, const vector<size_t>& num_at_risk, const vector<size_t>& num_deaths_daughter,
-                              const vector<size_t>& num_at_risk_daughter, size_t split_id) {
+                              const vector<size_t>& num_at_risk_daughter, size_t split_id, size_t daughter_entries) {
     size_t array_index = split_id * num_unique_event_times;
     double NAsum1 = 0;
     double NAsum2 = 0;
@@ -571,22 +790,33 @@ double SurvivalTree::conserve(const vector<size_t>& num_deaths, const vector<siz
         size_t at_risk1 = num_at_risk_daughter[array_index + i];
         size_t deaths2 = num_deaths[i] - deaths1;
         size_t at_risk2 = num_at_risk[i] - at_risk1;
-        if (deaths1 > 0) {
+        if (deaths1 > 0 && at_risk1 > 0) {
             NAsum1 += (double) deaths1 / at_risk1;
         }
-        if (deaths2 > 0) {
+        if (deaths2 > 0 && at_risk2 > 0) {
             NAsum2 += (double) deaths2 / at_risk2;
         }
 
         size_t at_risk1_next = num_at_risk_daughter[array_index + i + 1];
         size_t at_risk2_next = num_at_risk[i + 1] - at_risk1_next;
-        sum1 += (at_risk1 - at_risk1_next) * at_risk1_next * NAsum1;
-        sum2 += (at_risk2 - at_risk2_next) * at_risk2_next * NAsum2;
+        if (!delayed_entry) {
+            sum1 += (at_risk1 - at_risk1_next) * at_risk1_next * NAsum1;
+            sum2 += (at_risk2 - at_risk2_next) * at_risk2_next * NAsum2;
+        } else {
+            size_t difference1 = at_risk1 > at_risk1_next ? at_risk1 - at_risk1_next : at_risk1_next - at_risk1;
+            size_t difference2 = at_risk2 > at_risk2_next ? at_risk2 - at_risk2_next : at_risk2_next - at_risk2;
+            sum1 += difference1 * at_risk1_next * NAsum1;
+            sum2 += difference2 * at_risk2_next * NAsum2;
+        }
     }
 
-    size_t at_risk1 = num_at_risk_daughter[array_index];
-    size_t at_risk2 = num_at_risk[0] - at_risk1;
-    double cons = (at_risk1 * sum1 + at_risk2 * sum2) / num_at_risk[0];
+    size_t at_risk1 = delayed_entry ? daughter_entries : num_at_risk_daughter[array_index];
+    size_t initial_at_risk = delayed_entry ? num_entries : num_at_risk[0];
+    if (delayed_entry && initial_at_risk == 0) {
+        return -1;
+    }
+    size_t at_risk2 = initial_at_risk - at_risk1;
+    double cons = (at_risk1 * sum1 + at_risk2 * sum2) / initial_at_risk;
     return 1/(1 + cons);
 }
 
@@ -764,10 +994,15 @@ vector<double> selectCensoringAtTimes(const vector<double>& KM_cens, const vecto
     return result;
 }
 
-// computes the IPCW weights for each observation and event time (useful if one wants to extend to other error metrics)
+/*
+  computes the IPCW weights for each observation and event time (useful if one wants to extend to other error metrics).
+  For left-truncated survival data, KM_cens holds the estimated probabilities of being under observation H instead of
+  the censoring survival function, and an observation gets weight zero before its entry time (entry_times)
+*/
 vector<double> computeIPCW(const vector<double>& ind, const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
                            const NumericMatrix& KM_cens, const vector<double>& times, const vector<size_t>& last_observed_time_ids,
-                           const vector<double>& censoring_times, const vector<double>& censoring_before_event) {
+                           const vector<double>& censoring_times, const vector<double>& censoring_before_event,
+                           const vector<double>& entry_times) {
     // censoring_before_event supplies exact left limits when the event-time grid has been thinned
     size_t num_obs;
     bool multi_state;
@@ -820,6 +1055,10 @@ vector<double> computeIPCW(const vector<double>& ind, const vector<double>& uniq
         }
 
         for (size_t j = 0; j < num_unique_event_times; ++j) {
+            // the survival status is unobserved before the entry time
+            if (!entry_times.empty() && unique_event_times[j] < entry_times[i]) {
+                continue;
+            }
             if (times[obs_index] <= unique_event_times[j] && ind[i] == 1) {
                 if (censoring_before > 0) {
                     weights[i * num_unique_event_times + j] = 1 / (num_obs * censoring_before);
@@ -901,7 +1140,8 @@ vector<double> computeKLScore(const vector<double>& times, const vector<double>&
 // computes the IPCW weights for each observation and event time (useful if one wants to extend to other error metrics)
 vector<double> computeIPCWCpp(const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids, 
                               const vector<double>& KM_cens, vector<size_t> obs_indices, const vector<size_t>& last_observed_time_ids,
-                              const vector<double>& censoring_times, const vector<double>& censoring_before_events) {
+                              const vector<double>& censoring_times, const vector<double>& censoring_before_events,
+                              const vector<double>& entry_times) {
     // if obs_indices is not provided, it means that all observations should be used
     bool multi_state = !last_observed_time_ids.empty();
     size_t num_obs;
@@ -964,7 +1204,14 @@ vector<double> computeIPCWCpp(const vector<double>& times, const vector<double>&
             censoring_before_event = KM_cens[row * num_unique_event_times + event_censoring_index];
         }
 
+        // the survival status is unobserved before the entry time
+        const double entry_time = entry_times.empty() ? 0 :
+            (entry_times.size() == num_obs ? entry_times[row] : entry_times[obs_id]);
+
         for (size_t j = 0; j < num_unique_event_times; ++j) {
+            if (!entry_times.empty() && unique_event_times[j] < entry_time) {
+                continue;
+            }
             size_t index = row * num_unique_event_times + j;
             if (time <= unique_event_times[j] && indicator == 1) {
                 if (censoring_before_event > 0) {
@@ -1139,10 +1386,12 @@ vector<double> KaplanMeier(const vector<double>& na, size_t num_estimators) {
 }
 
 namespace {
-double computeConcordanceIndexQuadratic(const vector<double>& outcomes, const vector<double>& times, const vector<double>& ind) {
+double computeConcordanceIndexQuadratic(const vector<double>& outcomes, const vector<double>& times, const vector<double>& ind,
+                                        const vector<double>& entry_times) {
     double concordance = 0;
     double permissible = 0;
     size_t n = times.size();
+    const bool truncated = !entry_times.empty();
 
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = i + 1; j < n; ++j) {
@@ -1152,6 +1401,11 @@ double computeConcordanceIndexQuadratic(const vector<double>& outcomes, const ve
             }
             // similarly with i and j reversed
             if (times[j] < times[i] && ind[j] == 0) {
+                continue;
+            }
+            // with left truncation, the longer-lived observation must be under observation at the earlier event time
+            if (truncated && ((times[i] < times[j] && entry_times[j] >= times[i]) ||
+                              (times[j] < times[i] && entry_times[i] >= times[j]))) {
                 continue;
             }
             // if T_i = T_j and delta_i = delta_j, the pair is also considered incomparable
@@ -1189,6 +1443,12 @@ public:
         }
     }
 
+    void remove(size_t index) {
+        for (++index; index < counts.size(); index += index & -index) {
+            --counts[index];
+        }
+    }
+
     size_t sum(size_t end) const {
         size_t result = 0;
         for (; end > 0; end -= end & -end) {
@@ -1203,12 +1463,15 @@ private:
 }
 
 // computes Harrell's C-index for a list of outcomes and survival data
-double computeConcordanceIndex(const vector<double>& outcomes, const vector<double>& times, const vector<double>& ind) {
+double computeConcordanceIndex(const vector<double>& outcomes, const vector<double>& times, const vector<double>& ind,
+                               const vector<double>& entry_times) {
     size_t n = times.size();
+    const bool truncated = !entry_times.empty();
     for (size_t i = 0; i < n; ++i) {
         // the faster counting method assumes ordinary finite survival data with a binary indicator
-        if (!std::isfinite(outcomes[i]) || !std::isfinite(times[i]) || (ind[i] != 0 && ind[i] != 1)) {
-            return computeConcordanceIndexQuadratic(outcomes, times, ind);
+        if (!std::isfinite(outcomes[i]) || !std::isfinite(times[i]) || (ind[i] != 0 && ind[i] != 1) ||
+            (truncated && !std::isfinite(entry_times[i]))) {
+            return computeConcordanceIndexQuadratic(outcomes, times, ind, entry_times);
         }
     }
 
@@ -1231,11 +1494,47 @@ double computeConcordanceIndex(const vector<double>& outcomes, const vector<doub
     size_t num_later = 0;
     vector<size_t> group_ranks;
 
+    /*
+      with left truncation, a later observation is only comparable with an event at time t if it was under observation
+      at t, i.e. entered before t. As t decreases, observations are therefore removed again once t reaches their entry
+      times, in decreasing order of entry times (an observation entering at L >= t has a time above t, so it was added)
+    */
+    vector<size_t> entry_order;
+    vector<size_t> outcome_ranks;
+    size_t next_removal = 0;
+    if (truncated) {
+        entry_order.resize(n);
+        iota(entry_order.begin(), entry_order.end(), 0);
+        sort(entry_order.begin(), entry_order.end(), [&](size_t first, size_t second) {
+            if (entry_times[first] == entry_times[second]) {
+                return first < second;
+            }
+            return entry_times[first] > entry_times[second];
+        });
+        outcome_ranks.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            outcome_ranks[i] = lower_bound(outcome_values.begin(), outcome_values.end(), outcomes[i]) - outcome_values.begin();
+        }
+    }
+
     // observations at later times are added first, so rank counts replace pairwise comparisons
     for (size_t begin = 0; begin < n;) {
         size_t end = begin + 1;
         while (end < n && times[order[end]] == times[order[begin]]) {
             ++end;
+        }
+
+        if (truncated) {
+            const double time = times[order[begin]];
+            while (next_removal < n && entry_times[entry_order[next_removal]] >= time) {
+                size_t obs_id = entry_order[next_removal];
+                // only observations with later times are in the counts (an entry at or after its own time cannot be)
+                if (times[obs_id] > time) {
+                    later_outcomes.remove(outcome_ranks[obs_id]);
+                    --num_later;
+                }
+                ++next_removal;
+            }
         }
 
         size_t num_events = 0;

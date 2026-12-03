@@ -281,3 +281,112 @@ vector<double> selectColumns(const vector<double>& matrix, const vector<size_t>&
     }
     return res;
 }
+
+/*
+  Computes the estimated probability of being under observation, H(t) = P(L <= t < R), for an estimation sample of size n
+  on a censoring grid c_0 < c_1 < ... (which contains every entry and endpoint time, and zero if some entry time is
+  positive). The endpoint of an observation is its absorption (death in survival) or censoring time; censoring_states
+  is zero for an observed absorption and positive for censoring. An observation is at risk at grid time c_m when its
+  entry index (0 for L = 0, otherwise the first grid time after L) is at most m and its endpoint index (the grid
+  position of the endpoint) is at least m. With Y_m at risk, d_m absorptions, r_m censorings at c_m and a_{m+1} entries
+  joining the risk set at c_{m+1}, the number under observation and unabsorbed just after c_m is
+  Y(c_m+) = Y_{m+1} = Y_m - d_m - r_m + a_{m+1}, and the product-limit estimator of the absorption time is
+  S(c_m) = prod_{k <= m} (1 - d_k / Y_k). The curve H(c_m) = Y(c_m+) / (n S(c_m)) is computed recursively as
+
+      H(c_{-1}) = Y_0 / n,    H(c_m) = H(c_{m-1}) * (1 - (r_m - a_{m+1}) / (Y_m - d_m)),
+
+  restarting from the ratio itself after a period in which nobody is at risk. Without delayed entries a_{m+1} = 0 and
+  Y_0 = n, and the recursion is the Kaplan-Meier estimator of the censoring survival function (absorptions placed
+  before censorings at tied times), computed with exactly the same floating-point operations. With left truncation:
+  * H is extrapolated by its last value when nobody remains under observation and nobody enters later, as the
+    Kaplan-Meier estimator is;
+  * H is undefined (NaN) from the first time at which observations enter after everyone at risk has been absorbed
+    (S = 0), a failure of positivity;
+  * a sample without entries at time zero cannot anchor S at time zero. has_zero_entries reports this case, in which
+    the caller uses the curve of the nearest ancestor instead.
+  The multi-state and survival trees share this function, which takes the observations' grid positions directly.
+*/
+vector<double> observationProbabilityCurve(size_t num_censoring_times, const vector<size_t>& indices,
+                                           const vector<size_t>& entry_ids, const vector<size_t>& endpoint_ids,
+                                           const vector<uint8_t>& censoring_states, bool& has_zero_entries) {
+    vector<size_t> num_events(num_censoring_times, 0);
+    vector<size_t> num_censored_endpoints(num_censoring_times, 0);
+    vector<size_t> num_delayed_entries;       // only allocated for left-truncated data
+    size_t num_initially_at_risk = 0;         // observations at risk from time zero
+
+    for (size_t i : indices) {
+        const size_t endpoint_id = endpoint_ids[i];
+
+        /*
+          a left-truncated observation is at risk of being censored on (L, R], so it joins the risk set at the first
+          censoring-grid time after its entry time. An observation entering in an absorbing state is never at risk
+        */
+        const size_t entry_id = entry_ids[i];
+        if (entry_id > endpoint_id || entry_id >= num_censoring_times) {
+            continue;
+        }
+        if (entry_id == 0) {
+            ++num_initially_at_risk;
+        } else {
+            if (num_delayed_entries.empty()) {
+                num_delayed_entries.assign(num_censoring_times, 0);
+            }
+            ++num_delayed_entries[entry_id];
+        }
+
+        // no censoring or event
+        if (endpoint_id >= num_censoring_times) {
+            continue;
+        }
+        // no censoring but an event has occured
+        if (censoring_states[i] == 0) {
+            ++num_events[endpoint_id];
+        } else {
+            // otherwise censoring
+            ++num_censored_endpoints[endpoint_id];
+        }
+    }
+
+    has_zero_entries = num_initially_at_risk > 0;
+
+    // endpoints at a time remain at risk at that time and are removed before the next censoring time
+    vector<double> curve(num_censoring_times, 1);
+    const double sample_size = static_cast<double>(indices.size());
+    size_t current_num_at_risk = num_initially_at_risk;
+    double previous = indices.empty() ? 1.0 : static_cast<double>(num_initially_at_risk) / sample_size;
+    double absorption_survival = 1.0;         // S(c_m), only needed to restart the recursion
+    for (size_t t = 0; t < num_censoring_times; ++t) {
+        if (!num_delayed_entries.empty()) {
+            current_num_at_risk += num_delayed_entries[t];
+        }
+        const size_t next_entries = !num_delayed_entries.empty() && t + 1 < num_censoring_times ?
+            num_delayed_entries[t + 1] : 0;
+        if (current_num_at_risk > 0) {
+            absorption_survival *= 1.0 - static_cast<double>(num_events[t]) / static_cast<double>(current_num_at_risk);
+        }
+        double denominator = static_cast<double>(current_num_at_risk) - num_events[t];
+        double value;
+        if (std::isnan(previous)) {
+            value = previous;
+        } else if (denominator > 0) {
+            if (next_entries == 0) {
+                value = previous * (1.0 - num_censored_endpoints[t] / denominator);
+            } else {
+                value = previous * (1.0 - (static_cast<double>(num_censored_endpoints[t]) -
+                                           static_cast<double>(next_entries)) / denominator);
+            }
+        } else if (next_entries == 0) {
+            value = previous;
+        } else if (absorption_survival > 0) {
+            // nobody remains at risk after c_t (or everyone at risk is absorbed), but observations entering at c_t
+            // join the risk set at c_{t+1}: restart from the ratio Y(c_t+) / (n S(c_t))
+            value = static_cast<double>(next_entries) / (sample_size * absorption_survival);
+        } else {
+            value = numeric_limits<double>::quiet_NaN();
+        }
+        curve[t] = value;
+        previous = value;
+        current_num_at_risk -= num_events[t] + num_censored_endpoints[t];
+    }
+    return curve;
+}

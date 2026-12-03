@@ -96,6 +96,14 @@ Such an observation is at risk on `(L, R]`, so its first jump or censoring time 
 
 Prediction errors and variable importance weight each observation by the inverse of its estimated probability of being observed. An individual is scored from its entry time on, with weight `1 / H(t)` while under observation and unabsorbed, where `H(t) = P(L <= t < R | x)` is the probability of being under observation, and weight `1 / H(T-)` after an observed absorption at time `T`. In every leaf, `H(t) = Y(t+) / (n S(t))` with `Y(t+)` the number under observation and unabsorbed just after `t`, `n` the number of observations in the leaf and `S` the delayed-entry Kaplan-Meier estimator of the time to absorption. No assumption on the dependence between entry and censoring times is needed, and without left truncation `H` is exactly the Kaplan-Meier estimator of the censoring survival function, so the errors coincide with the usual inverse probability of censoring weighted errors. These errors need observations entering at time zero.
 
+Survival data with delayed entry are given in the counting-process form `Surv(entry, time, status)`, with the columns of `Surv()` taken in the order of the formula:
+
+```R
+truncated_forest <- jfforest(Surv(entry, time, status) ~ x1 + x2, data = survival_data)
+```
+
+An observation is at risk on `(entry, time]`. Survival is the two-state (alive to dead) special case of the multi-state model with known initial distribution `c(1, 0)`, and the survival forests handle delayed entry exactly as the corresponding two-state forests: the cumulative hazards, the log-rank splitting rules, the probabilities of being under observation and the Brier and Kullback-Leibler errors and importance agree. The C-index compares a pair only if the longer-lived observation entered before the earlier event time; it remains available without observations entering at time zero, while the Brier and Kullback-Leibler errors are then `NA`.
+
 For more in-depth examples of how to use the package for multi-state models, see [Example.html](Example/Example.html) or [Example.rmd](Example/Example.rmd).
 
 ### References

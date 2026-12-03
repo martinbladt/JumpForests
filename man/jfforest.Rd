@@ -32,7 +32,11 @@ jfforest(
 \arguments{
 \item{formula}{Model formula: \code{y ~ x1 + x2} for regression or classification,
 \code{Surv(time, status) ~ x1 + x2} for survival (\code{status = 1} for an event,
-\code{0} for censoring), or \code{MM ~ x1 + x2} for multi-state models. A numeric
+\code{0} for censoring), \code{Surv(entry, time, status) ~ x1 + x2} for survival
+data with delayed entry (see the section on left truncation), or
+\code{MM ~ x1 + x2} for multi-state models. The arguments of \code{Surv()} are
+column names of \code{data}, taken in the order of the formula whatever the
+order of the columns; with \code{~ .}, every other column is a feature. A numeric
 response selects regression; a factor, character, or logical response
 selects classification. Convert numeric class labels to a factor to fit
 a classification forest. Numeric features are treated as continuous;
@@ -162,9 +166,9 @@ and \code{oob.predictions.prob}. For survival and multi-state forests,
 \code{censoring.oob} contains OOB estimates of the censoring survival
 probability obtained by averaging leaf Kaplan-Meier estimators, with
 one row per observation and one column per time in \code{unique.event.times}.
-For left-truncated multi-state data, it instead averages the leaf
-estimates of the probability of being under observation (see the section
-on left truncation) over the trees in which they are available.
+For left-truncated survival and multi-state data, it instead averages the
+leaf estimates of the probability of being under observation (see the
+section on left truncation) over the trees in which they are available.
 OOB estimates require OOB trees for the observation. With
 \code{save_predictions = FALSE}, survival and multi-state
 prediction and error fields are initially \code{NULL}.
@@ -215,5 +219,21 @@ which has some, and errors are unavailable if no training observation enters
 at time zero. The weighted splitting rules \code{"petoprentice"} and
 \code{"flemingharrington"} need some observation entering at time zero or a
 supplied \code{initial_distribution}.
+
+Survival observations may enter after time zero as well, with the entry
+times given as the first argument of \code{Surv(entry, time, status)}: an
+observation is at risk on \verb{(entry, time]}, so entry times must be finite
+and non-negative and every time must exceed its entry time. Survival is the
+two-state (alive to dead) multi-state model with the known initial
+distribution \code{c(1, 0)}, and its Nelson--Aalen estimators, log-rank splitting
+rules, error weights and variable importance are those of that two-state
+model as described above (\code{"conserve"} uses the same statistic, evaluated on
+all observed times rather than only the event times). The C-index compares
+a pair only if the longer-lived observation entered before the earlier
+event time. Without observations entering at time zero, the C-index is
+still available, but the Brier and Kullback--Leibler errors are \code{NA} and
+their variable importance is unavailable. The fitted object reports
+\code{left.truncation} and \code{num.zero.entries}; entry times all at zero give the
+same model as \code{Surv(time, status)}.
 }
 

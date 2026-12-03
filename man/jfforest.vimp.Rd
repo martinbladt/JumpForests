@@ -68,12 +68,15 @@ Kullback-Leibler loss, regardless of \code{state_weights} used during fitting.
 Censoring weights from the unperturbed leaf assignments are retained
 when evaluating perturbed predictions.
 
-For multi-state forests fitted to left-truncated data, the weights are the
-inverse probabilities of being observed described in \code{\link[=jfforest]{jfforest()}}, and
-observations are scored from their entry time on. Trees without
-observations entering at time zero in their estimation sample cannot
-estimate these probabilities and are left out of the average. Importance
-is unavailable if no training observation enters at time zero.
+For survival and multi-state forests fitted to left-truncated data, the
+weights are the inverse probabilities of being observed described in
+\code{\link[=jfforest]{jfforest()}}, and observations are scored from their entry time on. Trees
+without observations entering at time zero in their estimation sample
+cannot estimate these probabilities and are left out of the average.
+Importance is unavailable if no training observation enters at time zero,
+except survival concordance importance, whose C-index compares a pair
+only if the longer-lived observation entered before the earlier event
+time.
 
 The forest must have OOB observations; sampling without replacement at
 \code{sample_rate = 1} leaves none. Survival concordance also needs comparable

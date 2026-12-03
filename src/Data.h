@@ -59,7 +59,15 @@ struct Data {
   const double* get_y_col_ptr(size_t col) const {
     return y.data() + col * num_obs;
   }
-  // return a specific y column for survival data (0: times, 1: indicators)
+  // whether survival data have entry (left-truncation) times, given as Surv(entry, time, status)
+  bool hasSurvivalEntryTimes() const {
+    return survival_entry_times;
+  }
+  // the entry time of a survival observation (zero without entry times)
+  double getSurvivalEntryTime(size_t row) const {
+    return survival_entry_times ? y[2 * num_obs + row] : 0;
+  }
+  // return a specific y column for survival data (0: times, 1: indicators, 2: entry times if supplied)
   vector<double> get_y_col(size_t col) const {
     vector<double> res(num_obs);
     for (size_t i = 0; i < num_obs; ++i) {
@@ -84,11 +92,14 @@ struct Data {
   double getEntryTime(size_t observation) const {
     return times[observation * max_response_length];
   }
-  // true if at least one trajectory enters after time zero
+  // true if at least one trajectory (multi-state) or observation (survival) enters after time zero
   bool isLeftTruncated() const {
     return left_truncated;
   }
-  // number of trajectories entering at time zero (these alone identify the initial distribution)
+  /*
+    number of trajectories (multi-state) or observations (survival) entering at time zero. These alone identify the
+    initial distribution and anchor the probability of being under observation at time zero
+  */
   size_t getNumberOfZeroEntries() const {
     return num_zero_entries;
   }
@@ -140,8 +151,9 @@ private:
   vector<uint8_t> states;             // state info for each trajectory as flattened 2D-array (only for multi-state data)
   vector<size_t> last_observed_times; // the last observed time for each observation saved as indices corresponding to the flattened times and states vectors
   vector<uint8_t> censoring_states;   // the state of the censoring time (0: no censoring, only for multi-state data)
-  bool left_truncated = false;        // true if some trajectory has a positive entry time (only for multi-state data)
-  size_t num_zero_entries = 0;        // number of trajectories with entry time zero (only for multi-state data)
+  bool left_truncated = false;        // true if some observation has a positive entry time (multi-state and survival data)
+  size_t num_zero_entries = 0;        // number of observations with entry time zero (multi-state and survival data)
+  bool survival_entry_times = false;  // true if survival data have a column of entry times (the third column of y)
 
   // data attributes
   size_t num_obs;                               // number of observations

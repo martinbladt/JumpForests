@@ -34,14 +34,31 @@ Data::Data(DataFrame data, const vector<size_t>& response_indices, vector<size_t
                 num_classes = unique[response_indices[0]];
             }
         }
-        // survival
-        else if (response_indices.size() == 2) {
-            y.assign(2*num_obs, 0);
+        /*
+          survival: times and indicators, and for left-truncated data (Surv(entry, time, status)) the entry times as a
+          third column. An observation with entry time L is at risk on (L, X]; without entry times every L is zero
+        */
+        else if (response_indices.size() == 2 || response_indices.size() == 3) {
+            y.assign(response_indices.size() * num_obs, 0);
             vector<double> times = as<vector<double>>(data[response_indices[0]]);
             vector<double> ind = as<vector<double>>(data[response_indices[1]]);
             for (size_t i = 0; i < num_obs; ++i) {
                 y[i] = times[i];
                 y[num_obs + i] = ind[i];
+            }
+            if (response_indices.size() == 3) {
+                survival_entry_times = true;
+                vector<double> entries = as<vector<double>>(data[response_indices[2]]);
+                for (size_t i = 0; i < num_obs; ++i) {
+                    y[2 * num_obs + i] = entries[i];
+                    if (entries[i] > 0) {
+                        left_truncated = true;
+                    } else {
+                        ++num_zero_entries;
+                    }
+                }
+            } else {
+                num_zero_entries = num_obs;
             }
         }
 

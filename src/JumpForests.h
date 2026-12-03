@@ -30,7 +30,9 @@ List JFCppTreePredictMultistate(const List& JFTree, DataFrame df, NumericVector 
 // error computation with trees
 void JFCppTreeErrorRegression(List& JFTree, const vector<double>& response);
 void JFCppTreeErrorClassification(List& JFTree, const vector<double>& response);
-void JFCppTreeErrorSurvival(List& JFTree, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times, const vector<size_t>& unique_event_time_ids);
+void JFCppTreeErrorSurvival(List& JFTree, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times,
+                            const vector<size_t>& unique_event_time_ids, const vector<double>& entry_times = {},
+                            bool scores_available = true);
 void JFCppTreeErrorMultistate(List& JFTree, const vector<double>& times, const vector<size_t>& last_observed_time_ids, const vector<double>& ind, 
                               const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
                               const vector<double>& brier_state_weights, const vector<double>& kl_state_weights, const vector<double>& spherical_state_weights);
@@ -64,7 +66,9 @@ List JFCppForestPredictMultistate(const List& JFForest, DataFrame df, NumericVec
 void JFCppForestErrorRegression(List& JFForest, const vector<double>& response);
 List JFCppForestErrorRegression(const vector<double>& predictions, const vector<double>& response);
 void JFCppForestErrorClassification(List& JFForest, const vector<double>& response);
-void JFCppForestErrorSurvival(List& JFForest, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids);
+void JFCppForestErrorSurvival(List& JFForest, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times,
+                              const vector<size_t>& response_event_time_ids, const vector<double>& entry_times = {},
+                              bool scores_available = true);
 List JFCppForestErrorSurvivalExternal(List& JFForest);
 void JFCppForestErrorMultistate(List& JFForest, const vector<double>& times, const vector<size_t>& last_observed_time_ids,
                                const vector<double>& ind, const vector<double>& unique_event_times,

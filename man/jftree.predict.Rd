@@ -22,8 +22,9 @@ right daughter at each split on that feature. \code{NULL} returns
 training predictions.}
 
 \item{compute_censoring}{Whether to return censoring survival probabilities
-estimated by leaf Kaplan-Meier estimators. Defaults to \code{FALSE}; only
-valid for survival and multi-state trees. For survival trees this flag
+estimated by leaf Kaplan-Meier estimators (for left-truncated data, the
+probabilities of being under observation; see \code{\link[=jftree]{jftree()}}). Defaults to
+\code{FALSE}; only valid for survival and multi-state trees. For survival trees this flag
 applies when \code{new_data} is supplied; for multi-state trees it also applies
 to training predictions.}
 

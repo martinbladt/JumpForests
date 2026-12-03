@@ -48,7 +48,9 @@ each observed class (or \code{NA} if that class is absent).
 \code{confusion.matrix} contains counts, with observed classes in rows and
 predicted classes in columns.
 \item Survival: \code{C.error} is \code{1 - C-index}, so smaller values mean better
-concordance. \code{IBS.error} is the integrated Brier score for survival
+concordance; with left truncation, a pair is compared only if the
+longer-lived observation entered before the earlier event time.
+\code{IBS.error} is the integrated Brier score for survival
 probabilities; \code{IKL.error} is the integrated Kullback-Leibler
 (logarithmic) loss. Their time-normalised counterparts are
 \code{normalised.IBS.error} and \code{normalised.IKL.error}.
@@ -84,4 +86,8 @@ evaluation data have the same entry and censoring mechanism; a warning is
 given if exactly one of the two data sets is left-truncated. Errors are
 unavailable for a model fitted to left-truncated data without observations
 entering at time zero, and every prediction needs an initial distribution.
+For survival models, evaluation data of a model fitted with
+\code{Surv(entry, time, status)} need the entry column; their C-index is always
+available, and their Brier and Kullback--Leibler errors are \code{NA} when
+unavailable.
 }

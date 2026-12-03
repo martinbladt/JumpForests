@@ -9,6 +9,9 @@
 #include <string>
 #include <stdexcept>
 #include <queue>
+#include <limits>
+#include <cmath>
+#include <cstdint>
 #include <Rcpp.h>
 
 using namespace std;
@@ -64,5 +67,14 @@ vector<bool> computeOOBIndicesDouble(const vector<size_t>& grow, const vector<si
 pair<vector<size_t>, vector<size_t>> partitionHonesty(const vector<size_t>& indices, mt19937& rng);
 // helper functions for Rcpp
 vector<double> selectColumns(const vector<double>& matrix, const vector<size_t>& cols, size_t row_length);
+
+/*
+  the estimated probability of being under observation, H(t) = P(L <= t < R), of a sample (indices may repeat) on a
+  censoring grid of num_censoring_times times, from the grid positions of the observations' entries and endpoints and
+  whether their endpoints are censored (positive censoring_states); see the definition for details
+*/
+vector<double> observationProbabilityCurve(size_t num_censoring_times, const vector<size_t>& indices,
+                                           const vector<size_t>& entry_ids, const vector<size_t>& endpoint_ids,
+                                           const vector<uint8_t>& censoring_states, bool& has_zero_entries);
 
 #endif // HELPER_H

@@ -1,8 +1,27 @@
 #include "ForestSurvival.h"
 
 #include <cmath>
+#include <limits>
 
 namespace {
+/*
+  with left truncation, a leaf curve (the estimated probability of being under observation) is unavailable (NaN) at
+  the times at which neither the leaf nor an ancestor can estimate it, and it is then left out of the forest average.
+  A time at which every curve is unavailable has an unavailable (NaN) average, which gives zero error weights
+*/
+void addAvailableCurve(const vector<double>& curve, vector<double>& sums, vector<size_t>& counts) {
+    for (size_t t = 0; t < curve.size(); ++t) {
+        if (!std::isnan(curve[t])) {
+            sums[t] += curve[t];
+            ++counts[t];
+        }
+    }
+}
+
+double availableAverage(double sum, size_t count) {
+    return count > 0 ? sum / count : numeric_limits<double>::quiet_NaN();
+}
+
 vector<double> eventTimesAtIDs(const vector<double>& event_times, const vector<size_t>& ids) {
     vector<double> selected_event_times;
     selected_event_times.reserve(ids.size());
@@ -12,9 +31,15 @@ vector<double> eventTimesAtIDs(const vector<double>& event_times, const vector<s
     return selected_event_times;
 }
 
+/*
+  the integrated Brier or Kullback-Leibler score of the OOB observations of a tree. With left truncation (entry_times
+  given), the censoring curves are the estimated probabilities of being under observation, and an observation has no
+  weight at the times before its entry
+*/
 double computeVIMPProbabilityLoss(const SurvivalTree& tree, const vector<size_t>& prediction_leaf_ids, const vector<size_t>& censoring_leaf_ids, 
                                   const vector<size_t>& observation_ids, const double* times, const double* ind, const vector<double>& score_times,
-                                  const vector<size_t>& score_time_ids, const vector<size_t>& censoring_time_ids, string error_type) {
+                                  const vector<size_t>& score_time_ids, const vector<size_t>& censoring_time_ids, string error_type,
+                                  const Data* entry_data = nullptr) {
     size_t num_obs = observation_ids.size();
     size_t num_score_times = score_times.size();
     const vector<double>& censoring_times = tree.getCensoringTimes();
@@ -37,7 +62,11 @@ double computeVIMPProbabilityLoss(const SurvivalTree& tree, const vector<size_t>
             censoring_before_event = censoring[static_cast<size_t>(distance(censoring_times.begin(), event_it) - 1)];
         }
 
+        const double entry_time = entry_data == nullptr ? 0 : entry_data->getSurvivalEntryTime(obs_id);
         for (size_t t = 0; t < num_score_times; ++t) {
+            if (entry_data != nullptr && score_times[t] < entry_time) {
+                continue;
+            }
             double weight = 0;
             if (time <= score_times[t] && indicator == 1) {
                 if (censoring_before_event > 0) {
@@ -121,6 +150,12 @@ void SurvivalForest::grow() {
     shared_ptr<vector<double>> censoring_times = make_shared<vector<double>>(this->censoring_times);
     shared_ptr<vector<size_t>> removal_time_ids = make_shared<vector<size_t>>(
       computeRemovalTimeIDs(*data, this->unique_event_times, this->response_event_time_ids));
+    // the positions of left-truncated data on the grids, shared by all trees (nothing is needed without truncation)
+    shared_ptr<const SurvivalEntryPositions> entry_positions;
+    if (data->isLeftTruncated()) {
+        entry_positions = make_shared<const SurvivalEntryPositions>(*data, this->unique_event_times,
+                                                                    this->response_event_time_ids, this->censoring_times);
+    }
 
     size_t n_threads = this->nworkers;
     Rcout << "Growing forest using " << n_threads << " threads" << endl;
@@ -139,7 +174,8 @@ void SurvivalForest::grow() {
             bootstrap_indices = sampleIndices(global_indices, subsample_size, swr, local_rng);
             oob_indices[i] = computeOOBIndices(bootstrap_indices, n);
             tree = make_unique<SurvivalTree>(unique_event_times, response_event_time_ids, true_event_time_ids,
-              std::move(bootstrap_indices), save_predictions, vector<size_t>(), censoring_times, removal_time_ids);
+              std::move(bootstrap_indices), save_predictions, vector<size_t>(), censoring_times, removal_time_ids,
+              entry_positions);
         } 
         // for honest trees, we differ between double and single bootstrap
         else {
@@ -152,7 +188,8 @@ void SurvivalForest::grow() {
                 vector<size_t> holdout = sampleIndices(partition.second, holdout_size, swr, local_rng);
                 oob_indices[i] = computeOOBIndicesDouble(grow, holdout, n);
                 tree = make_unique<SurvivalTree>(unique_event_times, response_event_time_ids, true_event_time_ids,
-                  std::move(grow), save_predictions, std::move(holdout), censoring_times, removal_time_ids);
+                  std::move(grow), save_predictions, std::move(holdout), censoring_times, removal_time_ids,
+                  entry_positions);
 
             } else {
                 // if no double bootstrap, bootstrap the whole dataset and then split
@@ -161,7 +198,8 @@ void SurvivalForest::grow() {
                 pair<vector<size_t>, vector<size_t>> partition = partitionHonesty(bootstrap_indices, local_rng);
                 oob_indices[i] = computeOOBIndices(bootstrap_indices, n);
                 tree = make_unique<SurvivalTree>(unique_event_times, response_event_time_ids, true_event_time_ids,
-                  std::move(partition.first), save_predictions, std::move(partition.second), censoring_times, removal_time_ids);
+                  std::move(partition.first), save_predictions, std::move(partition.second), censoring_times, removal_time_ids,
+                  entry_positions);
             }
         }
         uniform_int_distribution<size_t> dist(0, numeric_limits<size_t>::max());
@@ -179,7 +217,9 @@ void SurvivalForest::grow() {
 
 Computes all predictions, both in-bag and OOB. The first two flattened vectors are the in-bag and OOB
 Nelson-Aalen estimators. If compute_censoring = true, the third vector contains the OOB KM censoring
-estimators and the fourth contains the corresponding left limits at the observed event times
+estimators and the fourth contains the corresponding left limits at the observed event times. With left
+truncation, these are the estimated probabilities of being under observation, and a leaf curve which is
+unavailable (NaN) at a time is left out of the average at that time
 
 */
 
@@ -207,12 +247,14 @@ vector<vector<double>> SurvivalForest::computePredictions(bool compute_censoring
     for (size_t i = 0; i < ntrees; ++i) {
         survival_trees[i] = static_cast<SurvivalTree*>(trees[i].get());
     }
+    const bool left_truncated = data->isLeftTruncated();
 
     #pragma omp parallel num_threads(this->nworkers)
     {
         vector<double> pred(num_unique_event_times, 0);
         vector<double> oob_pred(num_unique_event_times, 0);
         vector<double> cens(compute_censoring ? num_unique_event_times : 0, 0);
+        vector<size_t> cens_counts(compute_censoring && left_truncated ? num_unique_event_times : 0, 0);
 
         #pragma omp for schedule(static)
         for (size_t i = 0; i < num_obs; ++i) {
@@ -220,9 +262,11 @@ vector<vector<double>> SurvivalForest::computePredictions(bool compute_censoring
             fill(oob_pred.begin(), oob_pred.end(), 0);
             if (compute_censoring) {
                 fill(cens.begin(), cens.end(), 0);
+                fill(cens_counts.begin(), cens_counts.end(), 0);
             }
             double num_oob_trees = 0;   // for keeping track of the number of trees where observation i is OOB
             double cens_before = 0;
+            size_t cens_before_count = 0;
 
             // compute the sum of all predictions for observation i
             for (size_t j = 0; j < ntrees; ++j) {
@@ -247,12 +291,21 @@ vector<vector<double>> SurvivalForest::computePredictions(bool compute_censoring
                     }
                     if (compute_censoring) {
                         const vector<double>& tree_cens = tree->getKMCensoring()[leaf_id];
-                        for (size_t t = 0; t < num_unique_event_times; ++t) {
-                            cens[t] += tree_cens[t];
-                        }
                         size_t censoring_time_id = censoring_before_ids[i];
-                        cens_before += censoring_time_id == censoring_times.size() ? 1 :
+                        double tree_cens_before = censoring_time_id == censoring_times.size() ? 1 :
                           tree->getKMCensoringFull()[leaf_id][censoring_time_id];
+                        if (!left_truncated) {
+                            for (size_t t = 0; t < num_unique_event_times; ++t) {
+                                cens[t] += tree_cens[t];
+                            }
+                            cens_before += tree_cens_before;
+                        } else {
+                            addAvailableCurve(tree_cens, cens, cens_counts);
+                            if (!std::isnan(tree_cens_before)) {
+                                cens_before += tree_cens_before;
+                                ++cens_before_count;
+                            }
+                        }
                     }
                 }
             }
@@ -268,9 +321,17 @@ vector<vector<double>> SurvivalForest::computePredictions(bool compute_censoring
             if (compute_censoring) {
                 for (size_t t = 0; t < num_unique_event_times; ++t) {
                     size_t index = i * num_unique_event_times + t;
-                    censoring[index] = num_oob_trees > 0 ? cens[t] / num_oob_trees : 0;
+                    if (!left_truncated) {
+                        censoring[index] = num_oob_trees > 0 ? cens[t] / num_oob_trees : 0;
+                    } else {
+                        censoring[index] = num_oob_trees > 0 ? availableAverage(cens[t], cens_counts[t]) : 0;
+                    }
                 }
-                censoring_before_event[i] = num_oob_trees > 0 ? cens_before / num_oob_trees : 0;
+                if (!left_truncated) {
+                    censoring_before_event[i] = num_oob_trees > 0 ? cens_before / num_oob_trees : 0;
+                } else {
+                    censoring_before_event[i] = num_oob_trees > 0 ? availableAverage(cens_before, cens_before_count) : 0;
+                }
             }
         }
     }
@@ -325,18 +386,23 @@ vector<vector<double>> SurvivalForest::computePredictions(const Data& new_data, 
         survival_trees[i] = static_cast<SurvivalTree*>(trees[i].get());
     }
 
+    const bool left_truncated = data->isLeftTruncated();
+
     #pragma omp parallel num_threads(this->nworkers)
     {
         vector<double> pred(num_unique_event_times, 0);
         vector<double> cens(compute_censoring ? num_unique_event_times : 0, 0);
+        vector<size_t> cens_counts(compute_censoring && left_truncated ? num_unique_event_times : 0, 0);
 
         #pragma omp for schedule(static)
         for (size_t i = 0; i < num_obs; ++i) {
             fill(pred.begin(), pred.end(), 0);
             if (compute_censoring) {
                 fill(cens.begin(), cens.end(), 0);
+                fill(cens_counts.begin(), cens_counts.end(), 0);
             }
             double cens_before = 0;
+            size_t cens_before_count = 0;
             for (size_t j = 0; j < ntrees; ++j) {
                 SurvivalTree* tree = survival_trees[j];
                 size_t leaf_id = tree->predictionLeafID(new_data, i);
@@ -346,13 +412,23 @@ vector<vector<double>> SurvivalForest::computePredictions(const Data& new_data, 
                 }
                 if (compute_censoring) {
                     const vector<double>& tree_cens = tree->getKMCensoring()[leaf_id];
-                    for (size_t t = 0; t < num_unique_event_times; ++t) {
-                        cens[t] += tree_cens[t];
+                    if (!left_truncated) {
+                        for (size_t t = 0; t < num_unique_event_times; ++t) {
+                            cens[t] += tree_cens[t];
+                        }
+                    } else {
+                        addAvailableCurve(tree_cens, cens, cens_counts);
                     }
                     if (evaluation_times != nullptr) {
                         size_t censoring_time_id = censoring_before_ids[i];
-                        cens_before += censoring_time_id == censoring_times.size() ? 1 :
+                        double tree_cens_before = censoring_time_id == censoring_times.size() ? 1 :
                           tree->getKMCensoringFull()[leaf_id][censoring_time_id];
+                        if (!left_truncated) {
+                            cens_before += tree_cens_before;
+                        } else if (!std::isnan(tree_cens_before)) {
+                            cens_before += tree_cens_before;
+                            ++cens_before_count;
+                        }
                     }
                 }
             }
@@ -363,10 +439,12 @@ vector<vector<double>> SurvivalForest::computePredictions(const Data& new_data, 
             }
             if (compute_censoring) {
                 for (size_t t = 0; t < num_unique_event_times; ++t) {
-                    censoring[i * num_unique_event_times + t] = cens[t] / ntrees;
+                    censoring[i * num_unique_event_times + t] = !left_truncated ? cens[t] / ntrees :
+                        availableAverage(cens[t], cens_counts[t]);
                 }
                 if (evaluation_times != nullptr) {
-                    censoring_before_event[i] = cens_before / ntrees;
+                    censoring_before_event[i] = !left_truncated ? cens_before / ntrees :
+                        availableAverage(cens_before, cens_before_count);
                 }
             }
         }
@@ -463,6 +541,8 @@ const vector<double>& SurvivalForest::prepareVIMPBaseline(string error_type) {
     baseline->assign(ntrees, std::numeric_limits<double>::quiet_NaN());
     const double* times = data->get_y_col_ptr(0);
     const double* ind = data->get_y_col_ptr(1);
+    const bool left_truncated = data->isLeftTruncated();
+    const Data* entry_data = left_truncated ? data.get() : nullptr;
 
     #pragma omp parallel for schedule(dynamic) num_threads(this->nworkers)
     for (size_t i = 0; i < ntrees; ++i) {
@@ -478,19 +558,31 @@ const vector<double>& SurvivalForest::prepareVIMPBaseline(string error_type) {
             vector<double> times_tree(num_oob_obs);
             vector<double> ind_tree(num_oob_obs);
             vector<double> outcomes(num_oob_obs);
+            vector<double> entry_tree(left_truncated ? num_oob_obs : 0);
             const vector<double>& chf_outcomes = tree->getCHFOutcomes();
             for (size_t j = 0; j < num_oob_obs; ++j) {
                 times_tree[j] = times[tree_oob_indices[j]];
                 ind_tree[j] = ind[tree_oob_indices[j]];
                 outcomes[j] = chf_outcomes[tree_leaf_ids[j]];
+                if (left_truncated) {
+                    entry_tree[j] = data->getSurvivalEntryTime(tree_oob_indices[j]);
+                }
             }
-            (*baseline)[i] = computeConcordanceIndex(outcomes, times_tree, ind_tree);
+            (*baseline)[i] = computeConcordanceIndex(outcomes, times_tree, ind_tree, entry_tree);
+            continue;
+        }
+
+        /*
+          with left truncation, a tree whose estimation sample has no entry at time zero cannot estimate the
+          probabilities of being under observation, so it cannot score and is left out (its baseline stays NaN)
+        */
+        if (left_truncated && !tree->censoringCurvesAvailable()) {
             continue;
         }
 
         tree->prepareSurvivalProbabilities();
         (*baseline)[i] = computeVIMPProbabilityLoss(*tree, tree_leaf_ids, tree_leaf_ids, tree_oob_indices,
-          times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type);
+          times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type, entry_data);
     }
 
     return *baseline;
@@ -513,6 +605,8 @@ double SurvivalForest::computeVIMPPermute(size_t feature, int feature_seed, stri
     const vector<double>& baseline = prepareVIMPBaseline(error_type);
     const double* times = data->get_y_col_ptr(0);
     const double* ind = data->get_y_col_ptr(1);
+    const bool left_truncated = data->isLeftTruncated();
+    const Data* entry_data = left_truncated ? data.get() : nullptr;
     vector<double> tree_vimp(ntrees, 0);
     vector<unsigned char> tree_valid(ntrees, 0);
 
@@ -523,6 +617,10 @@ double SurvivalForest::computeVIMPPermute(size_t feature, int feature_seed, stri
         const vector<size_t>& tree_leaf_ids = vimp_leaf_ids[i];
         size_t num_oob_obs = tree_oob_indices.size();
         if (num_oob_obs == 0) {
+            continue;
+        }
+        // with left truncation, a tree which cannot score is left out
+        if (!use_concordance && left_truncated && std::isnan(baseline[i])) {
             continue;
         }
 
@@ -554,13 +652,17 @@ double SurvivalForest::computeVIMPPermute(size_t feature, int feature_seed, stri
             vector<double> times_tree(num_oob_obs);
             vector<double> ind_tree(num_oob_obs);
             vector<double> outcomes_shuffled(num_oob_obs);
+            vector<double> entry_tree(left_truncated ? num_oob_obs : 0);
             const vector<double>& chf_outcomes = tree->getCHFOutcomes();
             for (size_t j = 0; j < num_oob_obs; ++j) {
                 times_tree[j] = times[tree_oob_indices[j]];
                 ind_tree[j] = ind[tree_oob_indices[j]];
                 outcomes_shuffled[j] = chf_outcomes[shuffled_leaf_ids[j]];
+                if (left_truncated) {
+                    entry_tree[j] = data->getSurvivalEntryTime(tree_oob_indices[j]);
+                }
             }
-            double cindex_shuffled = computeConcordanceIndex(outcomes_shuffled, times_tree, ind_tree);
+            double cindex_shuffled = computeConcordanceIndex(outcomes_shuffled, times_tree, ind_tree, entry_tree);
             if (std::isfinite(baseline[i]) && std::isfinite(cindex_shuffled)) {
                 tree_vimp[i] = baseline[i] - cindex_shuffled;
                 tree_valid[i] = 1;
@@ -569,7 +671,8 @@ double SurvivalForest::computeVIMPPermute(size_t feature, int feature_seed, stri
         }
 
         double shuffled_loss = computeVIMPProbabilityLoss(*tree, shuffled_leaf_ids, tree_leaf_ids,
-          tree_oob_indices, times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type);
+          tree_oob_indices, times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type,
+          entry_data);
         tree_vimp[i] = shuffled_loss - baseline[i];
         tree_valid[i] = 1;
     }
@@ -606,6 +709,8 @@ double SurvivalForest::computeVIMPRandom(size_t feature, int feature_seed, strin
     const vector<double>& baseline = prepareVIMPBaseline(error_type);
     const double* times = data->get_y_col_ptr(0);
     const double* ind = data->get_y_col_ptr(1);
+    const bool left_truncated = data->isLeftTruncated();
+    const Data* entry_data = left_truncated ? data.get() : nullptr;
     vector<double> tree_vimp(ntrees, 0);
     vector<double> tree_weight(ntrees, 0);
 
@@ -616,6 +721,10 @@ double SurvivalForest::computeVIMPRandom(size_t feature, int feature_seed, strin
         const vector<size_t>& tree_leaf_ids = vimp_leaf_ids[i];
         size_t num_oob_obs = tree_oob_indices.size();
         if (num_oob_obs == 0) {
+            continue;
+        }
+        // with left truncation, a tree which cannot score is left out
+        if (!use_concordance && left_truncated && std::isnan(baseline[i])) {
             continue;
         }
 
@@ -643,13 +752,17 @@ double SurvivalForest::computeVIMPRandom(size_t feature, int feature_seed, strin
             vector<double> times_tree(num_oob_obs);
             vector<double> ind_tree(num_oob_obs);
             vector<double> outcomes_random(num_oob_obs);
+            vector<double> entry_tree(left_truncated ? num_oob_obs : 0);
             const vector<double>& chf_outcomes = tree->getCHFOutcomes();
             for (size_t j = 0; j < num_oob_obs; ++j) {
                 times_tree[j] = times[tree_oob_indices[j]];
                 ind_tree[j] = ind[tree_oob_indices[j]];
                 outcomes_random[j] = chf_outcomes[random_leaf_ids[j]];
+                if (left_truncated) {
+                    entry_tree[j] = data->getSurvivalEntryTime(tree_oob_indices[j]);
+                }
             }
-            double cindex_random = computeConcordanceIndex(outcomes_random, times_tree, ind_tree);
+            double cindex_random = computeConcordanceIndex(outcomes_random, times_tree, ind_tree, entry_tree);
             if (std::isfinite(baseline[i]) && std::isfinite(cindex_random)) {
                 tree_vimp[i] = (baseline[i] - cindex_random) * num_oob_obs;
                 tree_weight[i] = num_oob_obs;
@@ -658,7 +771,8 @@ double SurvivalForest::computeVIMPRandom(size_t feature, int feature_seed, strin
         }
 
         double random_loss = computeVIMPProbabilityLoss(*tree, random_leaf_ids, tree_leaf_ids,
-          tree_oob_indices, times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type);
+          tree_oob_indices, times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type,
+          entry_data);
         tree_vimp[i] = random_loss - baseline[i];
         tree_weight[i] = 1;
     }

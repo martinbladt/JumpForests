@@ -6,7 +6,11 @@
 #'
 #' @param formula Model formula: `y ~ x1 + x2` for regression or classification,
 #'   `Surv(time, status) ~ x1 + x2` for survival (`status = 1` for an event,
-#'   `0` for censoring), or `MM ~ x1 + x2` for multi-state models. A numeric
+#'   `0` for censoring), `Surv(entry, time, status) ~ x1 + x2` for survival
+#'   data with delayed entry (see the section on left truncation), or
+#'   `MM ~ x1 + x2` for multi-state models. The arguments of `Surv()` are
+#'   column names of `data`, taken in the order of the formula whatever the
+#'   order of the columns; with `~ .`, every other column is a feature. A numeric
 #'   response selects regression; a factor, character, or logical response
 #'   selects classification. Convert numeric class labels to a factor to fit
 #'   a classification tree. Numeric features are treated as continuous;
@@ -127,6 +131,22 @@
 #'   `"flemingharrington"` need some observation entering at time zero or a
 #'   supplied `initial_distribution`.
 #'
+#'   Survival observations may enter after time zero as well, with the entry
+#'   times given as the first argument of `Surv(entry, time, status)`: an
+#'   observation is at risk on `(entry, time]`, so entry times must be finite
+#'   and non-negative and every time must exceed its entry time. Survival is the
+#'   two-state (alive to dead) multi-state model with the known initial
+#'   distribution `c(1, 0)`, and its Nelson--Aalen estimators, log-rank splitting
+#'   rules, error weights and variable importance are those of that two-state
+#'   model as described above (`"conserve"` uses the same statistic, evaluated on
+#'   all observed times rather than only the event times). The C-index compares
+#'   a pair only if the longer-lived observation entered before the earlier
+#'   event time. Without observations entering at time zero, the C-index is
+#'   still available, but the Brier and Kullback--Leibler errors are `NA` and
+#'   their variable importance is unavailable. The fitted object reports
+#'   `left.truncation` and `num.zero.entries`; entry times all at zero give the
+#'   same model as `Surv(time, status)`.
+#'
 #' @return A fitted tree object as a list with class `jf_tree`. Use `print()`
 #'   for a summary and `predict()` for predictions. Multi-state prediction
 #'   lists print compact summaries. Training predictions are stored in
@@ -134,9 +154,10 @@
 #'   leaf Kaplan-Meier estimates of the censoring survival probability, with
 #'   one row per observation on `unique.event.times`. The estimates on the
 #'   full censoring-time grid are in `censoring.full`, with times in
-#'   `censoring.times`. For left-truncated multi-state data, these are instead
-#'   the leaf estimates of the probability of being under observation used by
-#'   the error weights (see the section on left truncation), which reduce to
+#'   `censoring.times`. For left-truncated survival and multi-state data, these
+#'   are instead the leaf estimates of the probability of being under
+#'   observation used by the error weights (see the section on left
+#'   truncation), which reduce to
 #'   the censoring survival probabilities without truncation; `NaN` marks times
 #'   at which a leaf cannot estimate it.
 #' @md
@@ -229,17 +250,13 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
     }
     
   }
-  # if left hand side is "Surv(time, status)", survival
+  # if left hand side is "Surv(time, status)" or "Surv(entry, time, status)", survival
   else if (lhs[1] == "Surv") {
+    # the response columns in the order (time, status[, entry]), zero-based for C++
+    response_indices <- parse_surv_response(formula, data, "jftree")
+    inform_survival_left_truncation(data, response_indices)
     # preprocess the entire dataset
     processed_data <- preprocess_data(data)
-    # ensure that time is the first argument
-    response_indices <- which(names(data) %in% as.character(formula[[2]])[2:3])
-    if (length(unique(data[, response_indices[1]])) == 2) {
-      temp <- response_indices
-      response_indices <- c(temp[2], temp[1])
-    }
-    response_indices <- response_indices - 1  # for C++
     
     # formula determines the type of tree, the features and the response. if the
     # user supplies ~ ., all covariates are used
@@ -342,8 +359,9 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
 #'   right daughter at each split on that feature. `NULL` returns
 #'   training predictions.
 #' @param compute_censoring Whether to return censoring survival probabilities
-#'   estimated by leaf Kaplan-Meier estimators. Defaults to `FALSE`; only
-#'   valid for survival and multi-state trees. For survival trees this flag
+#'   estimated by leaf Kaplan-Meier estimators (for left-truncated data, the
+#'   probabilities of being under observation; see [jftree()]). Defaults to
+#'   `FALSE`; only valid for survival and multi-state trees. For survival trees this flag
 #'   applies when `new_data` is supplied; for multi-state trees it also applies
 #'   to training predictions.
 #' @param compute_initial Should predicted initial distributions also be returned?
@@ -492,6 +510,10 @@ jftree.predict <- function(tree_list, new_data = NULL, compute_censoring = FALSE
 #'   given if exactly one of the two data sets is left-truncated. Errors are
 #'   unavailable for a model fitted to left-truncated data without observations
 #'   entering at time zero, and every prediction needs an initial distribution.
+#'   For survival models, evaluation data of a model fitted with
+#'   `Surv(entry, time, status)` need the entry column; their C-index is always
+#'   available, and their Brier and Kullback--Leibler errors are `NA` when
+#'   unavailable.
 #'
 #' @return A named list of error metrics. Smaller losses are better; larger
 #'   `R2` is better.
@@ -508,7 +530,9 @@ jftree.predict <- function(tree_list, new_data = NULL, compute_censoring = FALSE
 #'     `confusion.matrix` contains counts, with observed classes in rows and
 #'     predicted classes in columns.
 #'   * Survival: `C.error` is `1 - C-index`, so smaller values mean better
-#'     concordance. `IBS.error` is the integrated Brier score for survival
+#'     concordance; with left truncation, a pair is compared only if the
+#'     longer-lived observation entered before the earlier event time.
+#'     `IBS.error` is the integrated Brier score for survival
 #'     probabilities; `IKL.error` is the integrated Kullback-Leibler
 #'     (logarithmic) loss. Their time-normalised counterparts are
 #'     `normalised.IBS.error` and `normalised.IKL.error`.
@@ -590,6 +614,9 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
   if (length(missing_columns) > 0) {
     stop("new_data is missing column(s): ", paste(missing_columns, collapse = ", "))
   }
+  if (tree_list$tree.type == "Survival") {
+    check_survival_new_data(tree_list, new_data, "jftree.error")
+  }
 
   # ensures the response and features have the same order as the original dataset
   new_data <- new_data[, c(response, covariates), drop = FALSE]
@@ -614,7 +641,11 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'
 #' @param formula Model formula: `y ~ x1 + x2` for regression or classification,
 #'   `Surv(time, status) ~ x1 + x2` for survival (`status = 1` for an event,
-#'   `0` for censoring), or `MM ~ x1 + x2` for multi-state models. A numeric
+#'   `0` for censoring), `Surv(entry, time, status) ~ x1 + x2` for survival
+#'   data with delayed entry (see the section on left truncation), or
+#'   `MM ~ x1 + x2` for multi-state models. The arguments of `Surv()` are
+#'   column names of `data`, taken in the order of the formula whatever the
+#'   order of the columns; with `~ .`, every other column is a feature. A numeric
 #'   response selects regression; a factor, character, or logical response
 #'   selects classification. Convert numeric class labels to a factor to fit
 #'   a classification forest. Numeric features are treated as continuous;
@@ -756,6 +787,22 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   `"flemingharrington"` need some observation entering at time zero or a
 #'   supplied `initial_distribution`.
 #'
+#'   Survival observations may enter after time zero as well, with the entry
+#'   times given as the first argument of `Surv(entry, time, status)`: an
+#'   observation is at risk on `(entry, time]`, so entry times must be finite
+#'   and non-negative and every time must exceed its entry time. Survival is the
+#'   two-state (alive to dead) multi-state model with the known initial
+#'   distribution `c(1, 0)`, and its Nelson--Aalen estimators, log-rank splitting
+#'   rules, error weights and variable importance are those of that two-state
+#'   model as described above (`"conserve"` uses the same statistic, evaluated on
+#'   all observed times rather than only the event times). The C-index compares
+#'   a pair only if the longer-lived observation entered before the earlier
+#'   event time. Without observations entering at time zero, the C-index is
+#'   still available, but the Brier and Kullback--Leibler errors are `NA` and
+#'   their variable importance is unavailable. The fitted object reports
+#'   `left.truncation` and `num.zero.entries`; entry times all at zero give the
+#'   same model as `Surv(time, status)`.
+#'
 #' @return A fitted forest object as a list with class `jf_forest`. Use
 #'   `print()` for a summary and `predict()` for predictions. When saved,
 #'   `predictions` contains ordinary training predictions using all trees,
@@ -765,9 +812,9 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   `censoring.oob` contains OOB estimates of the censoring survival
 #'   probability obtained by averaging leaf Kaplan-Meier estimators, with
 #'   one row per observation and one column per time in `unique.event.times`.
-#'   For left-truncated multi-state data, it instead averages the leaf
-#'   estimates of the probability of being under observation (see the section
-#'   on left truncation) over the trees in which they are available.
+#'   For left-truncated survival and multi-state data, it instead averages the
+#'   leaf estimates of the probability of being under observation (see the
+#'   section on left truncation) over the trees in which they are available.
 #'   OOB estimates require OOB trees for the observation. With
 #'   `save_predictions = FALSE`, survival and multi-state
 #'   prediction and error fields are initially `NULL`.
@@ -891,16 +938,12 @@ jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry 
     }
 
   }
-  # if left hand side is "Surv(time, status)", survival
+  # if left hand side is "Surv(time, status)" or "Surv(entry, time, status)", survival
   else if (lhs[1] == "Surv") {
+    # the response columns in the order (time, status[, entry]), zero-based for C++
+    response_indices <- parse_surv_response(formula, data, "jfforest")
+    inform_survival_left_truncation(data, response_indices)
     processed_data <- preprocess_data(data)
-    # time is always assumed to be the first argument
-    response_indices <- which(names(data) %in% as.character(formula[[2]])[2:3])
-    if (length(unique(data[, response_indices[1]])) == 2) {
-      temp <- response_indices
-      response_indices <- c(temp[2], temp[1])
-    }
-    response_indices <- response_indices - 1
 
     # formula determines the type of tree, the features and the response. if the
     # user supplies ~ ., all covariates are used
@@ -1132,6 +1175,69 @@ validate_supplied_initial_distribution <- function(initial_distribution, num_sta
   as.numeric(initial_distribution)
 }
 
+# Parses the survival response of a formula: Surv(time, status), or Surv(entry, time, status) for left-truncated data
+# (the counting-process form: an observation entering at time `entry` is at risk on (entry, time]). The arguments must
+# name columns of data and are taken in the order of the formula, whatever the order of the columns in data. Returns
+# the zero-based column indices in the order (time, status[, entry]) used by the C++ code.
+parse_surv_response <- function(formula, data, caller) {
+  fail <- function(...) stop(caller, "(): ", ..., call. = FALSE)
+  arguments <- as.list(formula[[2]])[-1]
+  if (!length(arguments) %in% c(2, 3) || any(nzchar(names(arguments)))) {
+    fail("the survival response must be Surv(time, status) or, for left-truncated data, Surv(entry, time, status), ",
+         "with unnamed arguments.")
+  }
+  if (!all(vapply(arguments, is.name, logical(1)))) {
+    fail("the arguments of Surv() must be column names of data.")
+  }
+  columns <- vapply(arguments, as.character, character(1))
+  if (anyDuplicated(columns) > 0) {
+    fail("the arguments of Surv() must be distinct columns.")
+  }
+  missing_columns <- setdiff(columns, names(data))
+  if (length(missing_columns) > 0) {
+    fail("data is missing column(s) of the survival response: ", paste(missing_columns, collapse = ", "))
+  }
+  if (length(columns) == 3) {
+    columns <- columns[c(2, 3, 1)]
+    validate_surv_entry(data[[columns[1]]], data[[columns[3]]], caller)
+  }
+  match(columns, names(data)) - 1
+}
+
+# Validates the entry times of left-truncated survival data: an observation is at risk on (entry, time].
+validate_surv_entry <- function(time, entry, caller) {
+  if (!is.numeric(entry) || any(!is.finite(entry)) || any(entry < 0)) {
+    stop(caller, "(): the entry times (the first argument of Surv(entry, time, status)) must be finite and ",
+         "non-negative.", call. = FALSE)
+  }
+  if (!is.numeric(time) || !isTRUE(all(time > entry))) {
+    stop(caller, "(): every time must be strictly after its entry time, since an observation is at risk on ",
+         "(entry, time].", call. = FALSE)
+  }
+}
+
+# Informs about consequences of the entry times when fitting a survival model.
+inform_survival_left_truncation <- function(data, response_indices) {
+  if (length(response_indices) == 3) {
+    entry <- data[[response_indices[3] + 1]]
+    if (any(entry > 0) && !any(entry == 0)) {
+      message("The survival data are left-truncated and no observation enters at time zero, so the probability of ",
+              "being under observation cannot be estimated: the Brier and Kullback-Leibler errors (IBS and IKL) and ",
+              "their variable importance are unavailable. The C-index is available.")
+    }
+  }
+}
+
+# Validates the entry times of new survival data for prediction errors, and warns when exactly one of the training and
+# evaluation data is left-truncated (see warn_entry_mismatch).
+check_survival_new_data <- function(model, new_data, caller) {
+  response <- model$response.names
+  if (length(response) == 3) {
+    validate_surv_entry(new_data[[response[1]]], new_data[[response[3]]], caller)
+    warn_entry_mismatch(model, list(left_truncated = any(new_data[[response[3]]] > 0)), caller)
+  }
+}
+
 # Informs about consequences of the entry times when fitting a multi-state model.
 inform_left_truncation <- function(jump, initial_distribution) {
   if (jump$left_truncated && jump$num_zero_entries == 0) {
@@ -1241,7 +1347,9 @@ normalize_max_depth <- function(max_depth) {
 #'   training data and ordinary estimates for `new_data`. For survival forests,
 #'   this applies when `new_data` is supplied. Defaults to `FALSE`; only
 #'   valid for survival and multi-state forests. Estimates are averages of
-#'   leaf Kaplan-Meier censoring survival probabilities.
+#'   leaf Kaplan-Meier censoring survival probabilities (for left-truncated
+#'   data, of the leaf probabilities of being under observation over the trees
+#'   in which they are available; see [jfforest()]).
 #' @param compute_initial Should predicted initial distributions also be returned?
 #'   With left truncation, a leaf without observations entering at time zero
 #'   uses its nearest ancestor's estimate; an initial distribution that cannot be
@@ -1412,7 +1520,10 @@ jfforest.predict <- function(forest_list, new_data = NULL, compute_censoring = F
 #'   and censoring mechanism; a warning is given if exactly one of the two data
 #'   sets is left-truncated. Errors are unavailable for a forest fitted to
 #'   left-truncated data without observations entering at time zero, and every
-#'   new-data prediction needs an initial distribution.
+#'   new-data prediction needs an initial distribution. For survival forests,
+#'   evaluation data of a forest fitted with `Surv(entry, time, status)` need
+#'   the entry column; their C-index is always available, and their Brier and
+#'   Kullback--Leibler errors are `NA` when unavailable.
 #'
 #' @return A named list of error metrics. Smaller losses are better; larger
 #'   `R2` is better.
@@ -1430,7 +1541,9 @@ jfforest.predict <- function(forest_list, new_data = NULL, compute_censoring = F
 #'     `confusion.matrix` contains counts, with observed classes in rows and
 #'     predicted classes in columns.
 #'   * Survival: `C.error` is `1 - C-index`, so smaller values mean better
-#'     concordance. `IBS.error` is the integrated Brier score for survival
+#'     concordance; with left truncation, a pair is compared only if the
+#'     longer-lived observation entered before the earlier event time.
+#'     `IBS.error` is the integrated Brier score for survival
 #'     probabilities; `KL.error` for OOB evaluation, or `IKL.error` with new
 #'     data, is the integrated Kullback-Leibler (logarithmic) loss. The
 #'     time-normalised fields are `normalised.IBS.error` and
@@ -1531,6 +1644,9 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
   if (length(missing_columns) > 0) {
     stop("new_data is missing column(s): ", paste(missing_columns, collapse = ", "))
   }
+  if (forest_list$tree.type == "Survival") {
+    check_survival_new_data(forest_list, new_data, "jfforest.error")
+  }
 
   # ensures the response and features have the same order as the original dataset
   new_data <- new_data[, c(response, covariates), drop = FALSE]
@@ -1591,12 +1707,15 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
 #'   Censoring weights from the unperturbed leaf assignments are retained
 #'   when evaluating perturbed predictions.
 #'
-#'   For multi-state forests fitted to left-truncated data, the weights are the
-#'   inverse probabilities of being observed described in [jfforest()], and
-#'   observations are scored from their entry time on. Trees without
-#'   observations entering at time zero in their estimation sample cannot
-#'   estimate these probabilities and are left out of the average. Importance
-#'   is unavailable if no training observation enters at time zero.
+#'   For survival and multi-state forests fitted to left-truncated data, the
+#'   weights are the inverse probabilities of being observed described in
+#'   [jfforest()], and observations are scored from their entry time on. Trees
+#'   without observations entering at time zero in their estimation sample
+#'   cannot estimate these probabilities and are left out of the average.
+#'   Importance is unavailable if no training observation enters at time zero,
+#'   except survival concordance importance, whose C-index compares a pair
+#'   only if the longer-lived observation entered before the earlier event
+#'   time.
 #'
 #'   The forest must have OOB observations; sampling without replacement at
 #'   `sample_rate = 1` leaves none. Survival concordance also needs comparable
@@ -1690,11 +1809,16 @@ print_tree <- function(tree_list, full = FALSE) {
     if (length(tree_list$unique.event.times) <= 20) {
       cat("Unique event times:", tree_list$unique.event.times, "\n")
     }
+    print_survival_entry_information(tree_list)
     cat("Training error (C-index):",tree_list$C.error, "\n")
-    cat("Training error (IBS):", tree_list$ibs, "\n")
-    cat("Training error (normalised IBS):", tree_list$ibs.normalised, "\n")
-    cat("Training error (IKL):", tree_list$ikl, "\n")
-    cat("Training error (normalised IKL):", tree_list$ikl.normalised, "\n")
+    if (isTRUE(tree_list$left.truncation) && isTRUE(is.na(tree_list$ibs))) {
+      cat("Training errors (IBS, IKL): unavailable (no observation in the estimation sample enters at time zero)\n")
+    } else {
+      cat("Training error (IBS):", tree_list$ibs, "\n")
+      cat("Training error (normalised IBS):", tree_list$ibs.normalised, "\n")
+      cat("Training error (IKL):", tree_list$ikl, "\n")
+      cat("Training error (normalised IKL):", tree_list$ikl.normalised, "\n")
+    }
   }
   if (tree_list$tree.type == "Multi-state") {
     if (length(tree_list$unique.event.times) <= 20) {
@@ -1808,10 +1932,13 @@ print_forest <- function(forest_list) {
     if (length(forest_list$unique.event.times) <= 20) {
       cat("Unique event times:", forest_list$unique.event.times, "\n")
     }
+    print_survival_entry_information(forest_list)
     if (!is.null(forest_list$C.error)) {
       cat("OOB error (C-index):", forest_list$C.error, "\n")
     }
-    if (!is.null(forest_list$ibs)) {
+    if (isTRUE(forest_list$left.truncation) && isTRUE(is.na(forest_list$ibs))) {
+      cat("OOB errors (IBS, IKL): unavailable (no observation in the estimation samples enters at time zero)\n")
+    } else if (!is.null(forest_list$ibs)) {
       cat("OOB error (IBS):", forest_list$ibs, "\n")
       cat("OOB error (normalised IBS):", forest_list$ibs.normalised, "\n")
       cat("OOB error (IKL):", forest_list$ikl, "\n")
@@ -1889,6 +2016,14 @@ print_entry_information <- function(model) {
       cat(" and ", sources[["unavailable"]], " have none", sep = "")
     }
     cat("\n")
+  }
+}
+
+# Prints the entry information of a left-truncated survival model (nothing without truncation).
+print_survival_entry_information <- function(model) {
+  if (isTRUE(model$left.truncation)) {
+    cat("Left truncation: Yes (", model$num.zero.entries, " of ", model$num.obs,
+        " observations enter at time zero)\n", sep = "")
   }
 }
 
