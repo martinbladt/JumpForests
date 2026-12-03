@@ -4,8 +4,47 @@
 #include "Tree.h"
 
 /*
-  the compact response representation below depends only on the data and the common event-time grid. A single tree owns
-  one instance, while every tree in a forest can safely share the same immutable instance during parallel growing.
+  The time grids of a multi-state model, derived once from the training data. A fitted tree or forest keeps them, and the
+  trees of a forest share one immutable instance:
+  * event_times: zero and the unique transition times, thinned to num_event_times times if this is positive;
+  * censoring_times: the grid of the observation-probability curves, which contains the event times and every endpoint and
+    entry time of the training data. The curves only change at these times, so they are exactly represented on this grid;
+  * event_censoring_time_ids: for each event time, the last censoring-grid position at or before it (or the size of the
+    censoring grid if there is none).
+*/
+struct MultistateGrid {
+  MultistateGrid(const Data& data, size_t num_event_times);
+  vector<double> event_times;
+  vector<double> censoring_times;
+  vector<size_t> event_censoring_time_ids;
+};
+
+/*
+  The positions of the response paths of a data set (the training data or new data) on the grids of a fitted model:
+  * response_event_time_ids: the event-grid position of every entry of the padded response paths (see
+    computeResponseEventTimeIDsMultistate);
+  * censoring_endpoint_ids: for each observation, the first censoring-grid position at or after its endpoint;
+  * censoring_entry_ids: for each observation, the censoring-grid position at which it joins the risk set of the
+    observation-probability curve, which is zero for an entry at time zero and otherwise the first grid time after its
+    entry time (a left-truncated observation is at risk of being censored on (L, R]).
+  The training positions are computed once and shared by a forest and all its trees.
+*/
+struct MultistatePositions {
+  MultistatePositions(const Data& data, shared_ptr<const MultistateGrid> grid);
+  // the censoring-grid position of H(T-) for an observation with endpoint T: the last grid time before T, or the first
+  // grid time if T equals it (an absorption at time zero, H(0-) := H(0)); the size of the censoring grid if there is none
+  size_t endpointLeftLimitID(size_t observation, double endpoint) const;
+
+  shared_ptr<const MultistateGrid> grid;
+  vector<size_t> response_event_time_ids;
+  vector<size_t> censoring_endpoint_ids;
+  vector<size_t> censoring_entry_ids;
+};
+
+/*
+  the compact response representation below depends only on the data and the training positions. It is only needed while
+  growing: a single tree owns one instance, while every tree in a forest can safely share the same immutable instance
+  during parallel growing.
 */
 struct MultistateValidJumpInfo {
   size_t from_state;
@@ -40,23 +79,23 @@ enum class InitialDistributionSource : uint8_t {
 };
 
 shared_ptr<const MultistateResponseData> prepareMultistateResponseData(
-  const Data& data, const vector<size_t>& response_event_time_ids,
-  size_t num_unique_event_times, size_t num_states);
+  const Data& data, const MultistatePositions& positions, size_t num_states);
 
 class MultistateTree : public Tree {
 public:
-  MultistateTree(shared_ptr<vector<double>> unique_event_times, shared_ptr<vector<size_t>> response_event_time_ids,
-            vector<size_t> subset_indices, uint8_t num_states, bool save_predictions,
-            vector<size_t> estimation_indices = {}, shared_ptr<vector<double>> censoring_times = nullptr,
+  // positions are those of the training data (shared by a forest), and response_data is only supplied by forests
+  MultistateTree(shared_ptr<const MultistatePositions> positions, vector<size_t> subset_indices, uint8_t num_states,
+            bool save_predictions, vector<size_t> estimation_indices = {},
             shared_ptr<const MultistateResponseData> response_data = nullptr,
-            shared_ptr<const vector<size_t>> censoring_endpoint_ids = nullptr,
             shared_ptr<const vector<double>> fh_weights_a = nullptr,
             shared_ptr<const vector<double>> fh_weights_b = nullptr,
-            shared_ptr<const vector<double>> supplied_initial_distribution = nullptr,
-            shared_ptr<const vector<size_t>> censoring_entry_ids = nullptr);
+            shared_ptr<const vector<double>> supplied_initial_distribution = nullptr);
 
+  shared_ptr<const MultistateGrid> getGrid() const {
+    return grid;
+  }
   const vector<double>& getEventTimes() const {
-    return *unique_event_times;
+    return grid->event_times;
   }
   const size_t getNumberOfUniqueEventTimes() const {
     return num_unique_event_times;
@@ -71,7 +110,7 @@ public:
     return KM_censoring_full;
   }
   const vector<double>& getCensoringTimes() const {
-    return *censoring_times;
+    return grid->censoring_times;
   }
   const vector<vector<double>>& getInitDist() const {
     return init_dist;
@@ -103,10 +142,13 @@ public:
     vector<size_t>().swap(prediction_node_IDs);
   }
 private:
-  shared_ptr<vector<double>> unique_event_times;        // vector of ordered unique event times across (pooled across all jumps)
+  shared_ptr<const MultistateGrid> grid;                // the event-time and censoring grids, kept by the fitted tree
   size_t num_unique_event_times;                        // number of unique event times
-  shared_ptr<vector<size_t>> response_event_time_ids;   // the indices of unique_event_times corresponding to the response times (flattened array)
-  shared_ptr<vector<double>> censoring_times;           // vector of ordered unique times for the censoring distribution
+  /*
+    the positions of the training data on the grids (shared by a forest), needed until the leaf curves exist: released
+    after growing, or after the lazy computation of the curves if they are not computed while growing
+  */
+  shared_ptr<const MultistatePositions> positions;
   size_t num_censoring_times;                           // number of unique censoring times
   size_t num_states;                                    // number of states (saved as size_t to avoid overflow in flattened indices)
   size_t dim;                                           // number of entries in a single num_states x num_states matrix
@@ -136,9 +178,6 @@ private:
     Forest-owned trees share these immutable values instead of constructing one complete copy for every tree.
   */
   shared_ptr<const MultistateResponseData> response_data;
-  vector<size_t> event_censoring_time_ids;                  // maps event times to the corresponding position in the censoring grid
-  shared_ptr<const vector<size_t>> censoring_endpoint_ids;  // forest-shared endpoint positions in the censoring grid
-  shared_ptr<const vector<size_t>> censoring_entry_ids;     // forest-shared entry positions in the censoring grid
   vector<vector<size_t>> jump_event_time_ids;               // parent-node times with a nonzero count for each valid transition
   bool multistate_data_prepared = false;
 
@@ -234,11 +273,9 @@ private:
     }
     response_data.reset();
     vector<vector<size_t>>().swap(jump_event_time_ids);
-    response_event_time_ids.reset();
     if (save_predictions) {
       censoring_km_ready = true;
-      censoring_endpoint_ids.reset();
-      censoring_entry_ids.reset();
+      positions.reset();
     }
 
     // the vectors below remain part of the fitted tree, but their spare capacity is no longer needed after growing
@@ -262,17 +299,16 @@ vector<double> uniqueCensoringTimesMultistate(const vector<double>& unique_event
 vector<size_t> computeResponseEventTimeIDsMultistate(const vector<double>& unique_event_times, const vector<double>& times,
                                                      const vector<uint8_t>& states, uint8_t max_response_length);
 size_t observedEntryEventTimeID(const vector<double>& unique_event_times, double entry_time, size_t response_entry_id);
-vector<bool> computeStateIndicatorsMultistate(const Data& data, const vector<size_t>& response_event_time_ids,
-                                              const vector<double>& unique_event_times);
+// positions are those of data on the grids of the fitted model (as for the two functions below)
+vector<bool> computeStateIndicatorsMultistate(const Data& data, const MultistatePositions& positions);
 
-// the observation-probability curve of a sample (indices may repeat) on the censoring grid; the two lookups are optional
-vector<double> observationProbabilityCurve(const Data& data, const vector<double>& censoring_times,
-                                           const vector<size_t>& indices, const vector<size_t>* censoring_endpoint_ids,
-                                           const vector<size_t>* censoring_entry_ids, bool& has_zero_entries);
+// the observation-probability curve of a sample (indices may repeat) on the censoring grid
+vector<double> observationProbabilityCurve(const Data& data, const MultistatePositions& positions,
+                                           const vector<size_t>& indices, bool& has_zero_entries);
 
 // inverse probability of observation weights for multi-state scores (one row of event-time weights per observation)
-vector<double> computeIPCWMultistate(const Data& data, const vector<double>& unique_event_times,
-                                     const vector<double>& observation_probabilities, const vector<double>& censoring_times);
+vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions& positions,
+                                     const vector<double>& observation_probabilities);
 
 // error computations for multi-states
 vector<double> computeKLScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,

@@ -236,6 +236,76 @@ void ensureFiniteOccupationProbabilities(const vector<double>& occupation_probab
   }
 }
 
+// the Brier, Kullback-Leibler and spherical scores of multi-state predictions at each time and state, and integrated
+struct MultistateScores {
+  vector<double> brier;
+  vector<double> kl;
+  vector<double> spherical;
+  pair<double, double> ibs;
+  pair<double, double> ikl;
+  pair<double, double> ispherical;
+};
+
+/*
+  scores the observations of data, whose positions on the grids of the fitted model are given. error_predictions holds
+  their occupation probabilities and observation-probability curves on the full censoring grid (see
+  computeErrorPredictions), so H(T-) can fall on a pure censoring or entry time absent from the event grid. The same
+  computation serves the training (OOB) errors and the errors on new data of trees and forests
+*/
+MultistateScores scoreMultistate(const Data& data, const MultistatePositions& positions,
+                                 const vector<vector<double>>& error_predictions, const MultistateScoreWeights& weights) {
+  const vector<double>& unique_event_times = positions.grid->event_times;
+
+  // the inverse probability of observation weights and whether each observation is observed in each state at each time
+  vector<double> IPCW_weights = computeIPCWMultistate(data, positions, error_predictions[1]);
+  vector<bool> states_ind = computeStateIndicatorsMultistate(data, positions);
+
+  MultistateScores scores;
+  scores.brier = computeBrierScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], weights.brier);
+  scores.ibs = computeIntegratedScore(scores.brier, unique_event_times, true);
+  scores.kl = computeKLScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], weights.kl);
+  scores.ikl = computeIntegratedScore(scores.kl, unique_event_times, true);
+  scores.spherical = computeSphericalScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0],
+                                                        weights.spherical);
+  scores.ispherical = computeIntegratedScore(scores.spherical, unique_event_times, true);
+  return scores;
+}
+
+// saves the training (OOB) scores in the list of a fitted tree or forest
+void saveMultistateScores(List& model, const MultistateScores& scores, size_t num_event_times) {
+  model["bs"] = scoresByTime(scores.brier, num_event_times);
+  model["kl"] = scoresByTime(scores.kl, num_event_times);
+  model["spherical"] = scoresByTime(scores.spherical, num_event_times);
+  model["ibs"] = scores.ibs.first;
+  model["ibs.normalised"] = scores.ibs.second;
+  model["ikl"] = scores.ikl.first;
+  model["ikl.normalised"] = scores.ikl.second;
+  model["is"] = scores.ispherical.first;
+  model["is.normalised"] = scores.ispherical.second;
+}
+
+// marks the training (OOB) errors of a fitted tree or forest as unavailable
+void saveUnavailableMultistateScores(List& model) {
+  model["ibs"] = NA_REAL;
+  model["ibs.normalised"] = NA_REAL;
+  model["ikl"] = NA_REAL;
+  model["ikl.normalised"] = NA_REAL;
+  model["is"] = NA_REAL;
+  model["is.normalised"] = NA_REAL;
+}
+
+// the integrated errors returned to R
+List multistateErrorList(const MultistateScores& scores) {
+  return List::create(
+    Named("IBS.error") = scores.ibs.first,
+    Named("normalised.IBS.error") = scores.ibs.second,
+    Named("IKL.error") = scores.ikl.first,
+    Named("normalised.IKL.error") = scores.ikl.second,
+    Named("IS.error") = scores.ispherical.first,
+    Named("normalised.IS.error") = scores.ispherical.second
+  );
+}
+
 double regressionSplitRuleParameter(RegressionSplitRule splitrule,
                                     const NumericVector& splitrule_par) {
   if (!regressionSplitRuleUsesParameter(splitrule)) {
@@ -530,22 +600,10 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
     Named("honest") = honest
   );
 
-  // determine the (sorted) unique event times
-  vector<double> unique_event_times = uniqueEventTimesMultistate(data->getTimes(), data->getStates(), data->getMaxResponseLength());
-
-  // if the user has specified a number of event times, thin the vector of unique event times
-  if (num_event_times > 0) {
-    unique_event_times = thinUniqueEventTimes(unique_event_times, num_event_times);
-  }
-  vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(unique_event_times, data->getTimes(), data->getStates(), data->getMaxResponseLength());
+  // the time grids (thinned to num_event_times if positive) and the positions of the response paths on them
+  auto grid = make_shared<const MultistateGrid>(*data, num_event_times);
+  auto positions = make_shared<const MultistatePositions>(*data, grid);
   shared_ptr<const vector<double>> supplied_initial = suppliedInitialDistribution(initial_distribution, data->getNumberOfStates());
-  vector<double> censoring_times = uniqueCensoringTimesMultistate(unique_event_times, data->getTimes(), data->getLastObservedTimes(),
-                                                                  data->getMaxResponseLength());
-
-  // create and grow the multi-state tree
-  shared_ptr<vector<double>> unique_event_times_ptr = make_shared<vector<double>>(unique_event_times);
-  shared_ptr<vector<size_t>> response_event_time_ids_ptr = make_shared<vector<size_t>>(response_event_time_ids);
-  shared_ptr<vector<double>> censoring_times_ptr = make_shared<vector<double>>(censoring_times);
 
   // check validity of splitrule argument
   vector<string> valid_splitrules = {"logrank", "gehan", "taroneware", "conserve", "approxlogrank", "petoprentice", "flemingharrington"};
@@ -564,14 +622,14 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
   unique_ptr<MultistateTree> tree;
   if (!honest) {
     tree = make_unique<MultistateTree>(
-      unique_event_times_ptr, response_event_time_ids_ptr, subset_indices_cpp, num_states,
-      true, vector<size_t>(), censoring_times_ptr, nullptr, nullptr, fh_weights.a, fh_weights.b, supplied_initial);
+      positions, subset_indices_cpp, num_states, true, vector<size_t>(), nullptr, fh_weights.a, fh_weights.b,
+      supplied_initial);
   } else {
     mt19937 rng(seed + 1);
     pair<vector<size_t>, vector<size_t>> partition = partitionHonesty(subset_indices_cpp, rng);
     tree = make_unique<MultistateTree>(
-      unique_event_times_ptr, response_event_time_ids_ptr, partition.first, num_states,
-      true, partition.second, censoring_times_ptr, nullptr, nullptr, fh_weights.a, fh_weights.b, supplied_initial);
+      positions, partition.first, num_states, true, partition.second, nullptr, fh_weights.a, fh_weights.b,
+      supplied_initial);
     tree->setRNG(rng);
   }
 
@@ -584,7 +642,7 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
   saveEntryMetadata(result, *data, supplied_initial, initial_source_counts);
 
   // specific to multi-states
-  NumericVector unique_event_times_R(unique_event_times.begin(), unique_event_times.end());
+  NumericVector unique_event_times_R(grid->event_times.begin(), grid->event_times.end());
   MultistateTree* tree_raw = tree.get();
   XPtr<MultistateTree> multistate_tree(tree.release(), true);   // cast the multi-state tree as an R pointer
   result["tree.type"] = "Multi-state";
@@ -596,22 +654,10 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
 
   // compute and save error estimate (unavailable for left-truncated data without entries at time zero)
   if (observationProbabilitiesEstimable(*data) && observationCurvesAvailable(*tree_raw)) {
-    vector<double> censoring_indicators(data->getNumberOfObs(), 0);
-    const vector<uint8_t> censoring_states = data->getCensoringStates();
-    for (size_t i = 0; i < data->getNumberOfObs(); ++i) {
-      if (censoring_states[i] == 0) {
-        censoring_indicators[i] = 1;    // censoring_state is 0 if and only if censoring has not occured
-      }
-    }
-    JFCppTreeErrorMultistate(result, data->getTimes(), data->getLastObservedTimes(), censoring_indicators,
-                             unique_event_times, response_event_time_ids, score_weights.brier, score_weights.kl, score_weights.spherical);
+    saveMultistateScores(result, scoreMultistate(*data, *positions, tree_raw->computeErrorPredictions(), score_weights),
+                         grid->event_times.size());
   } else {
-    result["ibs"] = NA_REAL;
-    result["ibs.normalised"] = NA_REAL;
-    result["ikl"] = NA_REAL;
-    result["ikl.normalised"] = NA_REAL;
-    result["is"] = NA_REAL;
-    result["is.normalised"] = NA_REAL;
+    saveUnavailableMultistateScores(result);
   }
 
   // save information about the tree itself
@@ -1014,44 +1060,6 @@ void JFCppTreeErrorSurvival(List& JFTree, const vector<double>& times, const vec
   JFTree["ikl.normalised"] = ikl.second;
 }
 
-// Multi-state
-
-void JFCppTreeErrorMultistate(List& JFTree, const vector<double>& times, const vector<size_t>& last_observed_time_ids, const vector<double>& ind, 
-                              const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
-                              const vector<double>& brier_state_weights, const vector<double>& kl_state_weights, const vector<double>& spherical_state_weights) {
-  MultistateTree* tree = ((XPtr<MultistateTree>) JFTree["Tree"]).get();
-  vector<vector<double>> error_predictions = tree->computeErrorPredictions();
-
-  // first compute the inverse probability of observation weights directly from the leaf-level curves
-  vector<double> IPCW_weights = computeIPCWMultistate(*tree->getData(), unique_event_times, error_predictions[1], tree->getCensoringTimes());
-
-  // compute the status of whether each observation is in each state at the given event times
-  vector<bool> states_ind = computeStateIndicatorsMultistate(*tree->getData(), response_event_time_ids, unique_event_times);
-
-  // compute the integrated Brier score (IBS) and the normalised IBS
-  vector<double> brier = computeBrierScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], brier_state_weights);
-  pair<double, double> ibs = computeIntegratedScore(brier, unique_event_times, true);
-
-  // compute the integrated Kullback-Leibler error and the normalised IKL
-  vector<double> kl = computeKLScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], kl_state_weights);
-  pair<double, double> ikl = computeIntegratedScore(kl, unique_event_times, true);
-
-  // compute the integrated spherical error and the normalised IS
-  vector<double> spherical = computeSphericalScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], spherical_state_weights);
-  pair<double, double> ispherical = computeIntegratedScore(spherical, unique_event_times, true);
-
-  // save all the error metrics in the tree list
-  JFTree["bs"] = scoresByTime(brier, unique_event_times.size());
-  JFTree["kl"] = scoresByTime(kl, unique_event_times.size());
-  JFTree["spherical"] = scoresByTime(spherical, unique_event_times.size());
-  JFTree["ibs"] = ibs.first;
-  JFTree["ibs.normalised"] = ibs.second;
-  JFTree["ikl"] = ikl.first;
-  JFTree["ikl.normalised"] = ikl.second;
-  JFTree["is"] = ispherical.first;
-  JFTree["is.normalised"] = ispherical.second;
-}
-
 // computes the error based on a a new dataset, here we don't need to specify the type of tree beforehand
 // [[Rcpp::export]]
 List JFCppTreeError(const List& JFTree, DataFrame df, NumericVector feature_indices,
@@ -1172,44 +1180,14 @@ List JFCppTreeErrorMultistate(const List& JFTree, uint8_t max_response_length, u
   ensureObservationProbabilitiesEstimable(*tree->getData(), "Prediction errors");
   ensureObservationCurvesAvailable(observationCurvesAvailable(*tree), "Prediction errors");
 
-  // Score on the fitted tree's event-time grid, including any thinning used at fit time.
-  const vector<double>& unique_event_times = tree->getEventTimes();
-  vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(
-    unique_event_times, new_data.getTimes(), new_data.getStates(), new_data.getMaxResponseLength());
-
+  // score on the fitted tree's grids, including any thinning used at fit time
+  MultistatePositions new_positions(new_data, tree->getGrid());
   MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
 
-  // compute only the occupation probabilities and censoring predictions needed by the two scores
+  // compute only the occupation probabilities and censoring predictions needed by the scores
   vector<vector<double>> error_predictions = tree->computeErrorPredictions(new_data);
   ensureFiniteOccupationProbabilities(error_predictions[0]);
-  // compute state indicators
-  vector<bool> states_ind = computeStateIndicatorsMultistate(new_data, response_event_time_ids, unique_event_times);
-
-  // now ready to compute Brier score error, starting with the inverse probability of observation weights
-  vector<double> IPCW_weights = computeIPCWMultistate(new_data, unique_event_times, error_predictions[1], tree->getCensoringTimes());
-
-  // compute IBS and normalised IBS
-  vector<double> brier = computeBrierScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], score_weights.brier);
-  pair<double, double> ibs = computeIntegratedScore(brier, unique_event_times, true);
-
-  // compute IKL and normalised IKL
-  vector<double> kl = computeKLScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], score_weights.kl);
-  pair<double, double> ikl = computeIntegratedScore(kl, unique_event_times, true);
-
-  // compute IS and normalised IS
-  vector<double> spherical = computeSphericalScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], score_weights.spherical);
-  pair<double, double> ispherical = computeIntegratedScore(spherical, unique_event_times, true);
-
-  // save in a list and return
-  List result = List::create(
-    Named("IBS.error") = ibs.first,
-    Named("normalised.IBS.error") = ibs.second,
-    Named("IKL.error") = ikl.first,
-    Named("normalised.IKL.error") = ikl.second,
-    Named("IS.error") = ispherical.first,
-    Named("normalised.IS.error") = ispherical.second
-  );
-  return result;
+  return multistateErrorList(scoreMultistate(new_data, new_positions, error_predictions, score_weights));
 }
 
 // growing random forests
@@ -1406,16 +1384,9 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
     Named("double.bootstrap") = double_bootstrap
   );
 
-  // determine the (sorted) unique event times and the corresponding response IDs
-  vector<double> unique_event_times = uniqueEventTimesMultistate(data->getTimes(), data->getStates(), data->getMaxResponseLength());
-
-  // if the user has specified a number of event times, thin the vector of unique event times
-  if (num_event_times > 0) {
-    unique_event_times = thinUniqueEventTimes(unique_event_times, num_event_times);
-  }
-
-  vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(
-    unique_event_times, data->getTimes(), data->getStates(), data->getMaxResponseLength());
+  // the time grids (thinned to num_event_times if positive) and the positions of the response paths on them
+  auto grid = make_shared<const MultistateGrid>(*data, num_event_times);
+  auto positions = make_shared<const MultistatePositions>(*data, grid);
   shared_ptr<const vector<double>> supplied_initial = suppliedInitialDistribution(initial_distribution, data->getNumberOfStates());
 
   // check validity of splitrule argument
@@ -1430,8 +1401,7 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
 
   // create and grow the multi-state forest (owned by a smart pointer until it is handed to R)
   unique_ptr<MultistateForest> forest_owner = make_unique<MultistateForest>(
-    unique_event_times, response_event_time_ids, data->getNumberOfStates(),
-    save_predictions, fh_weights.a, fh_weights.b, supplied_initial);
+    positions, data->getNumberOfStates(), save_predictions, fh_weights.a, fh_weights.b, supplied_initial);
   forest_owner->initialise(data, mtry, min_node_size, max_depth, nsplits, splitrule_cpp, ntrees, honest, swr, sample_rate, double_bootstrap, seed, nworkers);
   forest_owner->grow();
   MultistateForest* forest = forest_owner.get();
@@ -1444,7 +1414,7 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
   saveEntryMetadata(result, *data, supplied_initial, initial_source_counts);
 
   // specific to multi-states
-  NumericVector unique_event_times_R(unique_event_times.begin(), unique_event_times.end());
+  NumericVector unique_event_times_R(grid->event_times.begin(), grid->event_times.end());
   result["tree.type"] = "Multi-state";
   result["num.states"] = num_states;
   result["num.trees"] = ntrees;
@@ -1458,23 +1428,11 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
 
     // OOB errors are unavailable for left-truncated data without entries at time zero
     if (observationProbabilitiesEstimable(*data) && observationCurvesAvailable(*forest)) {
-      vector<double> censoring_indicators(data->getNumberOfObs(), 0);
-      const vector<uint8_t>& censoring_states = data->getCensoringStates();
-      for (size_t i = 0; i < data->getNumberOfObs(); ++i) {
-        if (censoring_states[i] == 0) {
-          censoring_indicators[i] = 1;
-        }
-      }
       MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
-      JFCppForestErrorMultistate(result, data->getTimes(), data->getLastObservedTimes(), censoring_indicators, unique_event_times,
-                                 response_event_time_ids, score_weights.brier, score_weights.kl, score_weights.spherical);
+      saveMultistateScores(result, scoreMultistate(*data, *positions, forest->computeErrorPredictions(), score_weights),
+                           grid->event_times.size());
     } else {
-      result["ibs"] = NA_REAL;
-      result["ibs.normalised"] = NA_REAL;
-      result["ikl"] = NA_REAL;
-      result["ikl.normalised"] = NA_REAL;
-      result["is"] = NA_REAL;
-      result["is.normalised"] = NA_REAL;
+      saveUnavailableMultistateScores(result);
     }
   } else {
     result["predictions"] = R_NilValue;
@@ -2005,40 +1963,6 @@ List JFCppForestErrorSurvivalExternal(List& JFForest) {
   return result;
 }
 
-// Multi-state
-
-void JFCppForestErrorMultistate(List& JFForest, const vector<double>& times, const vector<size_t>& last_observed_time_ids, const vector<double>& ind,
-                        const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
-                        const vector<double>& brier_state_weights, const vector<double>& kl_state_weights, const vector<double>& spherical_state_weights) {
-  MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
-  vector<vector<double>> error_predictions = forest->computeErrorPredictions();
-
-  /*
-    Use the full censoring grid so G(T-) can include pure censoring times which are absent from the event grid. This is
-    also the path used by single multi-state trees and VIMP, keeping all three error workflows coherent.
-  */
-  vector<double> IPCW_weights = computeIPCWMultistate(*forest->getData(), unique_event_times, error_predictions[1],
-                                                      forest->getCensoringTimes());
-  vector<bool> states_ind = computeStateIndicatorsMultistate(*forest->getData(), response_event_time_ids, unique_event_times);
-
-  vector<double> brier = computeBrierScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], brier_state_weights);
-  pair<double, double> ibs = computeIntegratedScore(brier, unique_event_times, true);
-  vector<double> kl = computeKLScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], kl_state_weights);
-  pair<double, double> ikl = computeIntegratedScore(kl, unique_event_times, true);
-  vector<double> spherical = computeSphericalScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], spherical_state_weights);
-  pair<double, double> ispherical = computeIntegratedScore(spherical, unique_event_times, true);
-
-  JFForest["bs"] = scoresByTime(brier, unique_event_times.size());
-  JFForest["kl"] = scoresByTime(kl, unique_event_times.size());
-  JFForest["spherical"] = scoresByTime(spherical, unique_event_times.size());
-  JFForest["ibs"] = ibs.first;
-  JFForest["ibs.normalised"] = ibs.second;
-  JFForest["ikl"] = ikl.first;
-  JFForest["ikl.normalised"] = ikl.second;
-  JFForest["is"] = ispherical.first;
-  JFForest["is.normalised"] = ispherical.second;
-}
-
 // Computes and saves OOB errors when predictions were not requested during fitting.
 // [[Rcpp::export]]
 List JFCppForestErrorMultistateExternal(List& JFForest, NumericVector state_weights) {
@@ -2049,31 +1973,11 @@ List JFCppForestErrorMultistateExternal(List& JFForest, NumericVector state_weig
   }
   ensureObservationCurvesAvailable(observationCurvesAvailable(*forest), "OOB prediction errors");
 
-  shared_ptr<Data> data = forest->getData();
-  const vector<double>& unique_event_times = forest->getEventTimes();
-  const vector<size_t>& response_event_time_ids = forest->getResponseEventTimeIDs();
-  vector<double> censoring_indicators(data->getNumberOfObs(), 0);
-  const vector<uint8_t>& censoring_states = data->getCensoringStates();
-  for (size_t i = 0; i < data->getNumberOfObs(); ++i) {
-    if (censoring_states[i] == 0) {
-      censoring_indicators[i] = 1;
-    }
-  }
-
-  size_t num_states = data->getNumberOfStates();
-  MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
-  JFCppForestErrorMultistate(JFForest, data->getTimes(), data->getLastObservedTimes(),
-                             censoring_indicators, unique_event_times, response_event_time_ids,
-                             score_weights.brier, score_weights.kl, score_weights.spherical);
-
-  return List::create(
-    Named("IBS.error") = JFForest["ibs"],
-    Named("normalised.IBS.error") = JFForest["ibs.normalised"],
-    Named("IKL.error") = JFForest["ikl"],
-    Named("normalised.IKL.error") = JFForest["ikl.normalised"],
-    Named("IS.error") = JFForest["is"],
-    Named("normalised.IS.error") = JFForest["is.normalised"]
-  );
+  MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, forest->getData()->getNumberOfStates());
+  MultistateScores scores = scoreMultistate(*forest->getData(), forest->getPositions(), forest->computeErrorPredictions(),
+                                            score_weights);
+  saveMultistateScores(JFForest, scores, forest->getEventTimes().size());
+  return multistateErrorList(scores);
 }
 
 // computes the error based on a a new dataset, here we don't need to specify the type of forest beforehand
@@ -2202,9 +2106,8 @@ List JFCppForestErrorMultistate(const List& JFForest, uint8_t max_response_lengt
   ensureObservationProbabilitiesEstimable(*forest->getData(), "Prediction errors");
   ensureObservationCurvesAvailable(observationCurvesAvailable(*forest), "Prediction errors");
 
-  const vector<double>& unique_event_times = forest->getEventTimes();
-  vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(
-    unique_event_times, new_data.getTimes(), new_data.getStates(), new_data.getMaxResponseLength());
+  // score on the fitted forest's grids, including any thinning used at fit time
+  MultistatePositions new_positions(new_data, forest->getGrid());
   MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
 
   /*
@@ -2213,24 +2116,7 @@ List JFCppForestErrorMultistate(const List& JFForest, uint8_t max_response_lengt
   */
   vector<vector<double>> error_predictions = forest->computeErrorPredictions(new_data);
   ensureFiniteOccupationProbabilities(error_predictions[0]);
-  vector<bool> states_ind = computeStateIndicatorsMultistate(new_data, response_event_time_ids, unique_event_times);
-  vector<double> IPCW_weights = computeIPCWMultistate(new_data, unique_event_times, error_predictions[1], forest->getCensoringTimes());
-
-  vector<double> brier = computeBrierScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], score_weights.brier);
-  pair<double, double> ibs = computeIntegratedScore(brier, unique_event_times, true);
-  vector<double> kl = computeKLScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], score_weights.kl);
-  pair<double, double> ikl = computeIntegratedScore(kl, unique_event_times, true);
-  vector<double> spherical = computeSphericalScoreCppMultistate(states_ind, IPCW_weights, unique_event_times, error_predictions[0], score_weights.spherical);
-  pair<double, double> ispherical = computeIntegratedScore(spherical, unique_event_times, true);
-
-  return List::create(
-    Named("IBS.error") = ibs.first,
-    Named("normalised.IBS.error") = ibs.second,
-    Named("IKL.error") = ikl.first,
-    Named("normalised.IKL.error") = ikl.second,
-    Named("IS.error") = ispherical.first,
-    Named("normalised.IS.error") = ispherical.second
-  );
+  return multistateErrorList(scoreMultistate(new_data, new_positions, error_predictions, score_weights));
 }
 
 // computes VIMP for a specific feature after the forest is grown
@@ -2500,14 +2386,14 @@ void testDataMultistate(const List& jump_data, uint8_t max_response_length, uint
   for (auto jump : data.getValidJumps()) {
     Rcout << "(" << static_cast<size_t>(jump.first) << ", " << static_cast<size_t>(jump.second) << ")";
   }
-  vector<double> unique_event_times = uniqueEventTimesMultistate(data.getTimes(), data.getStates(), data.getMaxResponseLength());
+  auto grid = make_shared<const MultistateGrid>(data, 0);
+  const vector<double>& unique_event_times = grid->event_times;
   Rcout << endl << "The unique event times are: (total number : " << unique_event_times.size() << "):" << endl;;
   printVector(unique_event_times);
   Rcout << "The response event time ids are: ";
-  vector<size_t> response_event_time_ids = computeResponseEventTimeIDsMultistate(
-    unique_event_times, data.getTimes(), data.getStates(), data.getMaxResponseLength());
-  printVector(response_event_time_ids);
-  vector<bool> state_indicators = data.computeStateIndicators(response_event_time_ids, unique_event_times);
+  MultistatePositions positions(data, grid);
+  printVector(positions.response_event_time_ids);
+  vector<bool> state_indicators = data.computeStateIndicators(positions.response_event_time_ids, unique_event_times);
   Rcout << "The state indicators are: ";
   printVector(state_indicators);
   Rcout << "The last observed time ids are: ";
@@ -2569,12 +2455,9 @@ List testObservationProbabilityCurve(List jump_data, uint8_t max_response_length
   vector<size_t> unique_cpp = as<vector<size_t>>(unique);
   Data data(jump_data, max_response_length, num_states, df_features, feature_indices_cpp, categorical_cpp, unique_cpp);
 
-  vector<double> unique_event_times = uniqueEventTimesMultistate(data.getTimes(), data.getStates(), data.getMaxResponseLength());
-  if (num_event_times > 0) {
-    unique_event_times = thinUniqueEventTimes(unique_event_times, num_event_times);
-  }
-  vector<double> censoring_times = uniqueCensoringTimesMultistate(unique_event_times, data.getTimes(), data.getLastObservedTimes(),
-                                                                  data.getMaxResponseLength());
+  // the grids and positions a tree or forest fitted to these data would use
+  auto grid = make_shared<const MultistateGrid>(data, num_event_times);
+  MultistatePositions positions(data, grid);
   vector<size_t> indices_cpp(indices.size());
   for (R_xlen_t i = 0; i < indices.size(); ++i) {
     if (indices[i] < 1 || static_cast<size_t>(indices[i]) > data.getNumberOfObs()) {
@@ -2583,9 +2466,9 @@ List testObservationProbabilityCurve(List jump_data, uint8_t max_response_length
     indices_cpp[i] = static_cast<size_t>(indices[i] - 1);
   }
   bool has_zero_entries = false;
-  vector<double> curve = observationProbabilityCurve(data, censoring_times, indices_cpp, nullptr, nullptr, has_zero_entries);
+  vector<double> curve = observationProbabilityCurve(data, positions, indices_cpp, has_zero_entries);
   return List::create(
-    Named("censoring.times") = censoring_times,
+    Named("censoring.times") = grid->censoring_times,
     Named("curve") = curve,
     Named("has.zero.entries") = has_zero_entries
   );

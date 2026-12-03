@@ -39,60 +39,42 @@ long double flemingHarringtonLogWeight(double occupation_probability, double a, 
 // constructor for MultistateTree
 //--------------------------------------------------------------------------------------
 
-// estimation_indices is only used for honest trees; the final two shared lookups are supplied by forests
-MultistateTree::MultistateTree(shared_ptr<vector<double>> unique_event_times, shared_ptr<vector<size_t>> response_event_time_ids, 
-                               vector<size_t> subset_indices, uint8_t num_states, bool save_predictions,
-                               vector<size_t> estimation_indices, shared_ptr<vector<double>> censoring_times,
+// estimation_indices is only used for honest trees, and response_data is only supplied by forests
+MultistateTree::MultistateTree(shared_ptr<const MultistatePositions> positions, vector<size_t> subset_indices,
+                               uint8_t num_states, bool save_predictions, vector<size_t> estimation_indices,
                                shared_ptr<const MultistateResponseData> response_data,
-                               shared_ptr<const vector<size_t>> censoring_endpoint_ids,
                                shared_ptr<const vector<double>> fh_weights_a,
                                shared_ptr<const vector<double>> fh_weights_b,
-                               shared_ptr<const vector<double>> supplied_initial_distribution,
-                               shared_ptr<const vector<size_t>> censoring_entry_ids) :
-    unique_event_times {unique_event_times}, response_event_time_ids {response_event_time_ids}, num_states {num_states},
+                               shared_ptr<const vector<double>> supplied_initial_distribution) :
+    grid {positions != nullptr ? positions->grid : nullptr}, positions {std::move(positions)}, num_states {num_states},
     dim {static_cast<size_t>(num_states) * num_states}, save_predictions {save_predictions},
     supplied_initial_distribution {std::move(supplied_initial_distribution)},
     forest_tree {response_data != nullptr},
     fh_weights_a {std::move(fh_weights_a)}, fh_weights_b {std::move(fh_weights_b)},
-    response_data {std::move(response_data)},
-    censoring_endpoint_ids {std::move(censoring_endpoint_ids)},
-    censoring_entry_ids {std::move(censoring_entry_ids)} {
+    response_data {std::move(response_data)} {
+    if (grid == nullptr) {
+        throw runtime_error("A multi-state tree needs the positions of its training data on the time grids");
+    }
     if (this->supplied_initial_distribution != nullptr && this->supplied_initial_distribution->size() != num_states) {
         throw runtime_error("The supplied initial distribution must contain one probability per state");
     }
     this->node_obs.push_back(std::move(subset_indices));
     this->holdout_node_obs.push_back(std::move(estimation_indices));
-    this->num_unique_event_times = unique_event_times->size();
-    this->censoring_times = censoring_times == nullptr ? unique_event_times : censoring_times;
-    this->num_censoring_times = this->censoring_times->size();
+    this->num_unique_event_times = grid->event_times.size();
+    this->num_censoring_times = grid->censoring_times.size();
     this->node_sizes.push_back(this->node_obs[0].size());
     this->num_jumps.resize(num_unique_event_times * dim);
     this->num_at_risk.resize(num_unique_event_times * num_states);
     this->num_censored.resize(num_unique_event_times * num_states);
-
-    /*
-      A forest stores full censoring curves and performs this common lookup once at forest level. Standalone trees retain
-      their own map because their public prediction output also includes censoring on the event-time grid.
-    */
-    if (!forest_tree) {
-        this->event_censoring_time_ids.resize(num_unique_event_times, num_censoring_times);
-        size_t censoring_time_id = 0;
-        for (size_t t = 0; t < num_unique_event_times; ++t) {
-            // both grids are sorted, so one forward pass replaces a separate binary search for every event time
-            while (censoring_time_id + 1 < num_censoring_times &&
-                   (*this->censoring_times)[censoring_time_id + 1] <= (*unique_event_times)[t]) {
-                ++censoring_time_id;
-            }
-            if (censoring_time_id < num_censoring_times &&
-                (*this->censoring_times)[censoring_time_id] <= (*unique_event_times)[t]) {
-                this->event_censoring_time_ids[t] = censoring_time_id;
-            }
-        }
-    }
 }
 
-shared_ptr<const MultistateResponseData> prepareMultistateResponseData(const Data& data, const vector<size_t>& response_event_time_ids,
-                                                                       size_t num_unique_event_times, size_t num_states) {
+shared_ptr<const MultistateResponseData> prepareMultistateResponseData(const Data& data, const MultistatePositions& positions,
+                                                                       size_t num_states) {
+    const vector<size_t>& response_event_time_ids = positions.response_event_time_ids;
+    if (response_event_time_ids.size() != data.getTimes().size()) {
+        throw runtime_error("The multi-state response positions do not match the training data");
+    }
+    const size_t num_unique_event_times = positions.grid->event_times.size();
     auto result = make_shared<MultistateResponseData>();
     size_t dim = num_states * num_states;
 
@@ -219,10 +201,7 @@ void MultistateTree::prepareMultistateData() {
 
     // standalone trees construct this once here; all trees in a forest receive the same immutable representation
     if (response_data == nullptr) {
-        if (response_event_time_ids == nullptr) {
-            throw runtime_error("Multi-state response-time IDs are missing");
-        }
-        response_data = prepareMultistateResponseData(*data, *response_event_time_ids, num_unique_event_times, num_states);
+        response_data = prepareMultistateResponseData(*data, *positions, num_states);
     }
 
     /*
@@ -915,43 +894,23 @@ void MultistateTree::computeCensoringKM(size_t node_index) {
   * a sample without entries at time zero cannot anchor S at time zero. has_zero_entries reports this case, in which
     the caller uses the curve of the nearest ancestor instead.
 */
-vector<double> observationProbabilityCurve(const Data& data, const vector<double>& censoring_times,
-                                           const vector<size_t>& indices, const vector<size_t>* censoring_endpoint_ids,
-                                           const vector<size_t>* censoring_entry_ids, bool& has_zero_entries) {
-    const size_t num_censoring_times = censoring_times.size();
+vector<double> observationProbabilityCurve(const Data& data, const MultistatePositions& positions,
+                                           const vector<size_t>& indices, bool& has_zero_entries) {
+    const size_t num_censoring_times = positions.grid->censoring_times.size();
     vector<size_t> num_events(num_censoring_times, 0);
     vector<size_t> num_censored_endpoints(num_censoring_times, 0);
     vector<size_t> num_delayed_entries;       // only allocated for left-truncated data
     size_t num_initially_at_risk = 0;         // observations at risk from time zero
-    const vector<double>& times = data.getTimes();
-    const vector<size_t>& last_observed_times = data.getLastObservedTimes();
     const vector<uint8_t>& censoring_states = data.getCensoringStates();
 
-    // every selected observation belongs to one terminal leaf, so looking up endpoints here costs no more searches than
-    // precomputing them for the full data and avoids retaining another size_t for every observation while growing
     for (size_t i : indices) {
-        size_t endpoint_id;
-        if (censoring_endpoint_ids != nullptr) {
-            endpoint_id = (*censoring_endpoint_ids)[i];
-        } else {
-            double endpoint = times[last_observed_times[i]];
-            endpoint_id = static_cast<size_t>(
-                lower_bound(censoring_times.begin(), censoring_times.end(), endpoint) -
-                censoring_times.begin());
-        }
+        const size_t endpoint_id = positions.censoring_endpoint_ids[i];
 
         /*
           a left-truncated observation is at risk of being censored on (L, R], so it joins the risk set at the first
           censoring-grid time after its entry time. An observation entering in an absorbing state is never at risk
         */
-        size_t entry_id = 0;
-        if (censoring_entry_ids != nullptr) {
-            entry_id = (*censoring_entry_ids)[i];
-        } else if (data.getEntryTime(i) > 0) {
-            entry_id = static_cast<size_t>(
-                upper_bound(censoring_times.begin(), censoring_times.end(), data.getEntryTime(i)) -
-                censoring_times.begin());
-        }
+        const size_t entry_id = positions.censoring_entry_ids[i];
         if (entry_id > endpoint_id || entry_id >= num_censoring_times) {
             continue;
         }
@@ -1022,8 +981,10 @@ vector<double> observationProbabilityCurve(const Data& data, const vector<double
 }
 
 vector<double> MultistateTree::observationProbabilityCurve(const vector<size_t>& indices, bool& has_zero_entries) const {
-    return ::observationProbabilityCurve(*data, *censoring_times, indices, censoring_endpoint_ids.get(),
-                                         censoring_entry_ids.get(), has_zero_entries);
+    if (positions == nullptr) {
+        throw runtime_error("The positions of the training data on the time grids are no longer available");
+    }
+    return ::observationProbabilityCurve(*data, *positions, indices, has_zero_entries);
 }
 
 void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index) {
@@ -1044,8 +1005,10 @@ void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, s
         }
     }
 
+    // a forest stores only the full curves; a standalone tree also reports the curve on the event-time grid
     vector<double> KM_event;
     if (!forest_tree) {
+        const vector<size_t>& event_censoring_time_ids = grid->event_censoring_time_ids;
         KM_event.assign(num_unique_event_times, 1);
         for (size_t t = 0; t < num_unique_event_times; ++t) {
             if (event_censoring_time_ids[t] < num_censoring_times) {
@@ -1091,12 +1054,10 @@ void MultistateTree::computeCensoringKMLazy() {
         }
     }
 
-    // once the leaf estimators exist, neither the bootstrap indices nor the event-to-censoring lookup is needed again
+    // once the leaf estimators exist, neither the bootstrap indices nor the training positions are needed again
     vector<uint32_t>().swap(censoring_indices);
     vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
-    vector<size_t>().swap(event_censoring_time_ids);
-    censoring_endpoint_ids.reset();
-    censoring_entry_ids.reset();
+    positions.reset();
     censoring_km_ready = true;
 }
 
@@ -1436,27 +1397,24 @@ vector<vector<double>> MultistateTree::computeErrorPredictions(const Data& new_d
   Without left truncation, H is the censoring survival function and these are the usual inverse probability of
   censoring weights, computed with the same floating-point operations as before.
 */
-vector<double> computeIPCWMultistate(const Data& data, const vector<double>& unique_event_times,
-                                     const vector<double>& observation_probabilities, const vector<double>& censoring_times) {
+vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions& positions,
+                                     const vector<double>& observation_probabilities) {
+    const vector<double>& unique_event_times = positions.grid->event_times;
+    // the last grid time at or before each event time (num_censoring_times if there is none)
+    const vector<size_t>& censoring_time_ids = positions.grid->event_censoring_time_ids;
     const size_t num_obs = data.getNumberOfObs();
     const size_t num_unique_event_times = unique_event_times.size();
-    const size_t num_censoring_times = censoring_times.size();
+    const size_t num_censoring_times = positions.grid->censoring_times.size();
     if (observation_probabilities.size() != num_obs * num_censoring_times) {
         throw invalid_argument("The observation-probability curves do not match the observations and censoring grid");
+    }
+    if (positions.censoring_endpoint_ids.size() != num_obs) {
+        throw invalid_argument("The multi-state response positions do not match the data");
     }
     const vector<double>& times = data.getTimes();
     const vector<size_t>& last_observed_times = data.getLastObservedTimes();
     const vector<uint8_t>& censoring_states = data.getCensoringStates();
     vector<double> weights(num_obs * num_unique_event_times, 0);
-
-    // the last grid time at or before each event time (num_censoring_times if there is none)
-    vector<size_t> censoring_time_ids(num_unique_event_times, num_censoring_times);
-    for (size_t j = 0; j < num_unique_event_times; ++j) {
-        auto it = upper_bound(censoring_times.begin(), censoring_times.end(), unique_event_times[j]);
-        if (it != censoring_times.begin()) {
-            censoring_time_ids[j] = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
-        }
-    }
 
     for (size_t row = 0; row < num_obs; ++row) {
         const size_t curve_offset = row * num_censoring_times;
@@ -1468,12 +1426,9 @@ vector<double> computeIPCWMultistate(const Data& data, const vector<double>& uni
 
         // H(T-): the curve at the last grid time before T, or H(0) for an absorption at time zero
         double censoring_before_event = 1;
-        auto it = lower_bound(censoring_times.begin(), censoring_times.end(), time);
-        if (it != censoring_times.begin()) {
-            size_t source_id = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
-            censoring_before_event = observation_probabilities[curve_offset + source_id];
-        } else if (num_censoring_times > 0 && censoring_times[0] <= time) {
-            censoring_before_event = observation_probabilities[curve_offset];
+        const size_t left_limit_id = positions.endpointLeftLimitID(row, time);
+        if (left_limit_id < num_censoring_times) {
+            censoring_before_event = observation_probabilities[curve_offset + left_limit_id];
         }
 
         for (size_t j = 0; j < num_unique_event_times; ++j) {
@@ -1761,10 +1716,69 @@ vector<size_t> computeResponseEventTimeIDsMultistate(const vector<double>& uniqu
     return response_event_time_ids;
 }
 
-/*
-  computes the observed state directly from each response path. The generic Data implementation reconstructs dense jump,
-  cumulative-jump, at-risk and censoring arrays for every observation; scoring only needs one true state bit at each time.
-*/
+// the time grids of a multi-state model, derived from the training data (see the definition)
+MultistateGrid::MultistateGrid(const Data& data, size_t num_event_times) {
+    event_times = uniqueEventTimesMultistate(data.getTimes(), data.getStates(), data.getMaxResponseLength());
+
+    // if the user has specified a number of event times, thin the vector of unique event times
+    if (num_event_times > 0) {
+        event_times = thinUniqueEventTimes(event_times, num_event_times);
+    }
+    censoring_times = uniqueCensoringTimesMultistate(event_times, data.getTimes(), data.getLastObservedTimes(),
+                                                     data.getMaxResponseLength());
+
+    const size_t num_event_grid_times = event_times.size();
+    const size_t num_censoring_times = censoring_times.size();
+    event_censoring_time_ids.assign(num_event_grid_times, num_censoring_times);
+    size_t censoring_time_id = 0;
+    for (size_t t = 0; t < num_event_grid_times; ++t) {
+        // both grids are sorted, so one forward pass replaces a separate binary search for every event time
+        while (censoring_time_id + 1 < num_censoring_times && censoring_times[censoring_time_id + 1] <= event_times[t]) {
+            ++censoring_time_id;
+        }
+        if (censoring_time_id < num_censoring_times && censoring_times[censoring_time_id] <= event_times[t]) {
+            event_censoring_time_ids[t] = censoring_time_id;
+        }
+    }
+}
+
+// the positions of the response paths of data on the grids of a fitted model (see the definition)
+MultistatePositions::MultistatePositions(const Data& data, shared_ptr<const MultistateGrid> grid) : grid {std::move(grid)} {
+    if (this->grid == nullptr) {
+        throw invalid_argument("The multi-state time grids are missing");
+    }
+    const vector<double>& times = data.getTimes();
+    const vector<size_t>& last_observed_times = data.getLastObservedTimes();
+    const vector<double>& censoring_times = this->grid->censoring_times;
+    response_event_time_ids = computeResponseEventTimeIDsMultistate(this->grid->event_times, times, data.getStates(),
+                                                                    data.getMaxResponseLength());
+
+    const size_t num_obs = data.getNumberOfObs();
+    censoring_endpoint_ids.resize(num_obs);
+    censoring_entry_ids.assign(num_obs, 0);
+    for (size_t i = 0; i < num_obs; ++i) {
+        const double endpoint = times[last_observed_times[i]];
+        censoring_endpoint_ids[i] = static_cast<size_t>(
+            lower_bound(censoring_times.begin(), censoring_times.end(), endpoint) - censoring_times.begin());
+        // a left-truncated observation joins the censoring risk set at the first censoring-grid time after its entry
+        const double entry_time = data.getEntryTime(i);
+        if (entry_time > 0) {
+            censoring_entry_ids[i] = static_cast<size_t>(
+                upper_bound(censoring_times.begin(), censoring_times.end(), entry_time) - censoring_times.begin());
+        }
+    }
+}
+
+size_t MultistatePositions::endpointLeftLimitID(size_t observation, double endpoint) const {
+    const vector<double>& censoring_times = grid->censoring_times;
+    const size_t endpoint_id = censoring_endpoint_ids[observation];
+    if (endpoint_id > 0) {
+        return endpoint_id - 1;
+    }
+    // the first grid time is at or after the endpoint, so the endpoint is itself a grid time only if it equals the first
+    return !censoring_times.empty() && censoring_times[0] <= endpoint ? 0 : censoring_times.size();
+}
+
 /*
   the first event time at which the state of a trajectory is observed: zero for an entry at time zero and otherwise the
   first event time at or after the entry time L, since the state at entry is recorded. response_entry_id is the entry
@@ -1780,8 +1794,13 @@ size_t observedEntryEventTimeID(const vector<double>& unique_event_times, double
     return min(first_at_or_after, response_entry_id);
 }
 
-vector<bool> computeStateIndicatorsMultistate(const Data& data, const vector<size_t>& response_event_time_ids,
-                                              const vector<double>& unique_event_times) {
+/*
+  computes the observed state directly from each response path. The generic Data implementation reconstructs dense jump,
+  cumulative-jump, at-risk and censoring arrays for every observation; scoring only needs one true state bit at each time.
+*/
+vector<bool> computeStateIndicatorsMultistate(const Data& data, const MultistatePositions& positions) {
+    const vector<size_t>& response_event_time_ids = positions.response_event_time_ids;
+    const vector<double>& unique_event_times = positions.grid->event_times;
     const size_t num_unique_event_times = unique_event_times.size();
     const vector<uint8_t>& states = data.getStates();
     const vector<size_t>& last_observed_times = data.getLastObservedTimes();

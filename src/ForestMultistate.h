@@ -6,8 +6,8 @@
 
 class MultistateForest : public Forest {
 public:
-  MultistateForest(const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
-                   uint8_t num_states, bool save_predictions,
+  // positions are those of the training data on the time grids, shared by all trees
+  MultistateForest(shared_ptr<const MultistatePositions> positions, uint8_t num_states, bool save_predictions,
                    shared_ptr<const vector<double>> fh_weights_a = nullptr,
                    shared_ptr<const vector<double>> fh_weights_b = nullptr,
                    shared_ptr<const vector<double>> supplied_initial_distribution = nullptr);
@@ -16,17 +16,20 @@ public:
   void grow();
 
   // get info
-  const vector<double>& getEventTimes() const {
-    return unique_event_times;
+  const MultistatePositions& getPositions() const {
+    return *positions;
   }
-  const vector<size_t>& getResponseEventTimeIDs() const {
-    return response_event_time_ids;
+  shared_ptr<const MultistateGrid> getGrid() const {
+    return positions->grid;
+  }
+  const vector<double>& getEventTimes() const {
+    return positions->grid->event_times;
   }
   size_t getNumUniqueEventTimes() const {
     return num_unique_event_times;
   }
   const vector<double>& getCensoringTimes() const {
-    return *censoring_times;
+    return positions->grid->censoring_times;
   }
   bool predictionsSaved() const {
     return save_predictions;
@@ -65,13 +68,10 @@ private:
 
   // quantities of interest specific to multi-state forests
   bool save_predictions;
-  const vector<double> unique_event_times;      // vector of ordered unique event times for all observations across all jumps
-  const vector<size_t> response_event_time_ids; // the indices of unique_event_times corresponding to the response times
+  shared_ptr<const MultistatePositions> positions;  // the time grids and the positions of the training data on them
   size_t num_unique_event_times;                // number of unique event times
   size_t num_states;                            // number of states, kept as size_t for safe flattened dimensions
   size_t dim;                                   // number of entries in one num_states x num_states matrix
-  shared_ptr<vector<double>> censoring_times;   // common censoring grid shared by all trees
-  vector<size_t> event_censoring_time_ids;      // common event-grid positions in the full censoring grid
   shared_ptr<const vector<double>> fh_weights_a; // source-state-specific Fleming--Harrington a-exponents
   shared_ptr<const vector<double>> fh_weights_b; // source-state-specific Fleming--Harrington b-exponents
   shared_ptr<const vector<double>> supplied_initial_distribution; // known initial distribution used in every leaf, if supplied
@@ -79,7 +79,6 @@ private:
   // lazily populated, response- and tree-level quantities shared by every
   // feature-specific VIMP computation
   bool vimp_cache_ready = false;
-  vector<double> vimp_event_times;                            // the complete time grid used by the ordinary errors (length = T)
   vector<uint8_t> vimp_observed_states;                       // observed state IDs used for scoring (length = T * n)
   vector<unsigned char> vimp_uncensored;                      // one when the final state was observed, zero when censored
   vector<size_t> vimp_first_endpoint_event_ids;               // id for the first scoring time at or after the endpoint (length = n)

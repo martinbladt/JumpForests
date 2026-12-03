@@ -55,7 +55,9 @@ double sphericalLossVIMP(const vector<double>& occupation, size_t time_offset, s
   VIMP scoring needs a single observed state ID at each time. Sweep each response path directly instead of first creating
   N*T*S packed indicators and then searching every state entry to recover the one true ID.
 */
-vector<uint8_t> observedStateIDsVIMP(const Data& data, const vector<size_t>& response_event_time_ids, const vector<double>& event_times) {
+vector<uint8_t> observedStateIDsVIMP(const Data& data, const MultistatePositions& positions) {
+    const vector<size_t>& response_event_time_ids = positions.response_event_time_ids;
+    const vector<double>& event_times = positions.grid->event_times;
     const size_t num_event_times = event_times.size();
     const vector<uint8_t>& states = data.getStates();
     const vector<size_t>& last_observed_times = data.getLastObservedTimes();
@@ -112,16 +114,20 @@ vector<uint8_t> observedStateIDsVIMP(const Data& data, const vector<size_t>& res
 
 // constructor for multi-state forests
 //--------------------------------------------------------------------------------------
-MultistateForest::MultistateForest(const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
-                                   uint8_t num_states, bool save_predictions,
+MultistateForest::MultistateForest(shared_ptr<const MultistatePositions> positions, uint8_t num_states,
+                                   bool save_predictions,
                                    shared_ptr<const vector<double>> fh_weights_a,
                                    shared_ptr<const vector<double>> fh_weights_b,
                                    shared_ptr<const vector<double>> supplied_initial_distribution) :
-    save_predictions {save_predictions}, unique_event_times {unique_event_times},
-    response_event_time_ids {response_event_time_ids}, num_unique_event_times {unique_event_times.size()},
+    save_predictions {save_predictions}, positions {std::move(positions)},
     num_states {num_states}, dim {static_cast<size_t>(num_states) * num_states},
     fh_weights_a {std::move(fh_weights_a)}, fh_weights_b {std::move(fh_weights_b)},
-    supplied_initial_distribution {std::move(supplied_initial_distribution)} {}
+    supplied_initial_distribution {std::move(supplied_initial_distribution)} {
+    if (this->positions == nullptr || this->positions->grid == nullptr) {
+        throw runtime_error("A multi-state forest needs the positions of its training data on the time grids");
+    }
+    num_unique_event_times = this->positions->grid->event_times.size();
+}
 
 // functions for growing multi-state forests
 //--------------------------------------------------------------------------------------
@@ -169,44 +175,8 @@ void MultistateForest::grow() {
     trees.resize(ntrees);
     oob_indices.resize(ntrees);
 
-    // create pointers to construct the trees
-    shared_ptr<vector<double>> unique_event_times = make_shared<vector<double>>(this->unique_event_times);
-    censoring_times = make_shared<vector<double>>(
-        uniqueCensoringTimesMultistate(this->unique_event_times, data->getTimes(), data->getLastObservedTimes(),
-                                       data->getMaxResponseLength()));
-    event_censoring_time_ids.assign(num_unique_event_times, censoring_times->size());
-    size_t censoring_time_id = 0;
-    for (size_t t = 0; t < num_unique_event_times; ++t) {
-        while (censoring_time_id + 1 < censoring_times->size() &&
-               (*censoring_times)[censoring_time_id + 1] <= this->unique_event_times[t]) {
-            ++censoring_time_id;
-        }
-        if (censoring_time_id < censoring_times->size() &&
-            (*censoring_times)[censoring_time_id] <= this->unique_event_times[t]) {
-            event_censoring_time_ids[t] = censoring_time_id;
-        }
-    }
-    shared_ptr<const MultistateResponseData> response_data = prepareMultistateResponseData(
-        *data, this->response_event_time_ids, num_unique_event_times, num_states);
-    auto endpoint_ids = make_shared<vector<size_t>>(n, censoring_times->size());
-    auto entry_ids = make_shared<vector<size_t>>(n, 0);
-    const vector<double>& response_times = data->getTimes();
-    const vector<size_t>& last_observed_times = data->getLastObservedTimes();
-    for (size_t observation = 0; observation < n; ++observation) {
-        const double endpoint = response_times[last_observed_times[observation]];
-        (*endpoint_ids)[observation] = static_cast<size_t>(
-            lower_bound(censoring_times->begin(), censoring_times->end(), endpoint) -
-            censoring_times->begin());
-        // a left-truncated observation joins the censoring risk set at the first censoring-grid time after its entry
-        const double entry_time = data->getEntryTime(observation);
-        if (entry_time > 0) {
-            (*entry_ids)[observation] = static_cast<size_t>(
-                upper_bound(censoring_times->begin(), censoring_times->end(), entry_time) -
-                censoring_times->begin());
-        }
-    }
-    shared_ptr<const vector<size_t>> censoring_endpoint_ids = endpoint_ids;
-    shared_ptr<const vector<size_t>> censoring_entry_ids = entry_ids;
+    // the compact response representation is only needed while growing, and all trees share one instance
+    shared_ptr<const MultistateResponseData> response_data = prepareMultistateResponseData(*data, *positions, num_states);
 
     size_t n_threads = this->nworkers;
     Rcout << "Growing forest using " << n_threads << " threads" << endl;
@@ -227,10 +197,8 @@ void MultistateForest::grow() {
             bootstrap_indices = sampleIndices(global_indices, subsample_size, swr, local_rng);
             oob_indices[i] = computeOOBIndices(bootstrap_indices, n);
             tree = make_unique<MultistateTree>(
-                unique_event_times, nullptr, std::move(bootstrap_indices), num_states,
-                save_predictions, vector<size_t>(), censoring_times, response_data,
-                censoring_endpoint_ids, fh_weights_a, fh_weights_b,
-                supplied_initial_distribution, censoring_entry_ids);
+                positions, std::move(bootstrap_indices), num_states, save_predictions, vector<size_t>(),
+                response_data, fh_weights_a, fh_weights_b, supplied_initial_distribution);
         } 
         // for honest trees, we differ between double and single bootstrap
         else {
@@ -243,10 +211,8 @@ void MultistateForest::grow() {
                 vector<size_t> holdout = sampleIndices(partition.second, holdout_size, swr, local_rng);
                 oob_indices[i] = computeOOBIndicesDouble(grow, holdout, n);
                 tree = make_unique<MultistateTree>(
-                    unique_event_times, nullptr, std::move(grow), num_states,
-                    save_predictions, std::move(holdout), censoring_times, response_data,
-                    censoring_endpoint_ids, fh_weights_a, fh_weights_b,
-                supplied_initial_distribution, censoring_entry_ids);
+                    positions, std::move(grow), num_states, save_predictions, std::move(holdout),
+                    response_data, fh_weights_a, fh_weights_b, supplied_initial_distribution);
 
             } else {
                 // if no double bootstrap, bootstrap the whole dataset and then split
@@ -254,10 +220,9 @@ void MultistateForest::grow() {
                 pair<vector<size_t>, vector<size_t>> partition = partitionHonesty(bootstrap_indices, local_rng);
                 oob_indices[i] = computeOOBIndices(bootstrap_indices, n);
                 tree = make_unique<MultistateTree>(
-                    unique_event_times, nullptr, std::move(partition.first), num_states,
-                    save_predictions, std::move(partition.second), censoring_times, response_data,
-                    censoring_endpoint_ids, fh_weights_a, fh_weights_b,
-                supplied_initial_distribution, censoring_entry_ids);
+                    positions, std::move(partition.first), num_states, save_predictions,
+                    std::move(partition.second), response_data, fh_weights_a, fh_weights_b,
+                    supplied_initial_distribution);
             }
         }
 
@@ -318,6 +283,7 @@ vector<vector<double>> MultistateForest::computePredictions(bool compute_initial
     }
     // with left truncation, a leaf curve can be unavailable (NaN) and is then left out of the average at that time
     const bool left_truncated = data->isLeftTruncated();
+    const vector<size_t>& event_censoring_time_ids = positions->grid->event_censoring_time_ids;
 
     #pragma omp parallel for schedule(static) num_threads(this->nworkers)
     for (size_t i = 0; i < num_obs; ++i) {
@@ -468,6 +434,7 @@ vector<vector<double>> MultistateForest::computePredictions(const Data& new_data
         multistate_trees[tree_id] = static_cast<MultistateTree*>(trees[tree_id].get());
     }
     const bool left_truncated = data->isLeftTruncated();
+    const vector<size_t>& event_censoring_time_ids = positions->grid->event_censoring_time_ids;
 
     #pragma omp parallel for schedule(static) num_threads(this->nworkers)
     for (size_t i = 0; i < num_obs; ++i) {
@@ -593,7 +560,7 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
     const size_t num_obs = new_data_provided ? new_data.getNumberOfObs() : data->getNumberOfObs();
     const size_t prediction_size = num_unique_event_times * dim;
     const size_t occupation_size = num_unique_event_times * num_states;
-    const size_t num_censoring_times = censoring_times->size();
+    const size_t num_censoring_times = positions->grid->censoring_times.size();
     vector<double> occupation(num_obs * occupation_size, 0);
     vector<double> censoring(num_obs * num_censoring_times, 0);
 
@@ -745,7 +712,6 @@ vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new
 // and before computing the KM censoring estimators in the leaves
 void MultistateForest::clearVIMPCache() {
     vimp_cache_ready = false;
-    vimp_event_times.clear();
     vimp_observed_states.clear();
     vimp_uncensored.clear();
     vimp_first_endpoint_event_ids.clear();
@@ -778,13 +744,13 @@ void MultistateForest::prepareVIMPCache() {
     const size_t num_obs = data->getNumberOfObs();
     const size_t num_states = data->getNumberOfStates();
     const size_t num_vimp_times = num_unique_event_times;
-    vimp_event_times = unique_event_times;
 
     /*
       Use the same complete grid as the ordinary multi-state error. In particular, time zero measures changes in predicted
       initial distributions and the trapezoidal integration range is now identical for ordinary error and VIMP.
     */
-    vimp_observed_states = observedStateIDsVIMP(*data, response_event_time_ids, vimp_event_times);
+    const vector<double>& vimp_event_times = positions->grid->event_times;
+    vimp_observed_states = observedStateIDsVIMP(*data, *positions);
 
     // vimp_uncensored[obs] is one when the final state was observed and zero when censoring occurred
     const vector<uint8_t>& censoring_states = data->getCensoringStates();
@@ -802,15 +768,14 @@ void MultistateForest::prepareVIMPCache() {
     vimp_oob_endpoint_ipcw.resize(ntrees);
     vimp_tree_uses_feature.assign(ntrees, vector<bool>(data->getNumberOfFeatures(), false));
 
-    // all trees in a forest share the same censoring grid
-    // precompute the exact G(t) and G(T-) lookup positions used by IPCW
-    const vector<double>& censoring_times = *this->censoring_times;
-    const size_t no_censoring_id = censoring_times.size();
-    const vector<size_t>& event_censoring_ids = event_censoring_time_ids;
+    // all trees in a forest share the same censoring grid and the exact H(t) and H(T-) lookup positions used by IPCW
+    const size_t no_censoring_id = positions->grid->censoring_times.size();
+    const vector<size_t>& event_censoring_ids = positions->grid->event_censoring_time_ids;
 
-    // for the subject endpoint, lower_bound - 1 gives the largest censoring time strictly before T_i, hence G(T_i-)
-    // recall that pure censoring times are not included in the unique event times for multi-states
+    // for the subject endpoint T_i, the largest censoring time strictly before T_i gives H(T_i-) (H(0) for an
+    // absorption at time zero); recall that pure censoring times are not included in the unique event times
     const vector<double>& times = data->getTimes();
+    const vector<size_t>& response_event_time_ids = positions->response_event_time_ids;
     vector<size_t> endpoint_censoring_ids(num_obs, no_censoring_id);
     vector<unsigned char> endpoint_witnessed(num_obs, 1);
     vimp_first_endpoint_event_ids.resize(num_obs);
@@ -825,14 +790,7 @@ void MultistateForest::prepareVIMPCache() {
                                                              response_event_time_ids[obs * data->getMaxResponseLength()]);
         // an absorption before entry (an observation entering after time zero in an absorbing state) gets no weight
         endpoint_witnessed[obs] = endpoint > entry_time || endpoint == 0;
-        // now determine where in the censoring time grid the endpoint belongs
-        // (recall that this grid is fixed for all trees, so it only needs to be computed once)
-        auto it = lower_bound(censoring_times.begin(), censoring_times.end(), endpoint);
-        if (it != censoring_times.begin()) {
-            endpoint_censoring_ids[obs] = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
-        } else if (!censoring_times.empty() && censoring_times[0] <= endpoint) {
-            endpoint_censoring_ids[obs] = 0;    // absorption at time zero uses the curve at time zero
-        }
+        endpoint_censoring_ids[obs] = positions->endpointLeftLimitID(obs, endpoint);
     }
     const bool left_truncated = data->isLeftTruncated();
     vimp_tree_scorable.assign(ntrees, 1);
@@ -892,7 +850,7 @@ void MultistateForest::prepareVIMPCache() {
             vector<double>& event_ipcw = event_ipcw_cache.back();
             for (size_t t = 0; t < num_vimp_times; ++t) {
                 // here the weight is computed; if censoring does not occur (== no_censoring_id),
-                // then the weight is 1/n, otherwise 1 / nG(t) (the subject is still at risk)
+                // then the weight is 1/n, otherwise 1 / nH(t) (the subject is still at risk)
                 size_t censoring_id = event_censoring_ids[t];
                 double censoring = censoring_id == no_censoring_id ?
                     1.0 : censoring_cache[node][censoring_id];  // recall censoring_cache is the KM estimator
@@ -902,7 +860,7 @@ void MultistateForest::prepareVIMPCache() {
             }
         }
 
-        // repeat the logic but for the endpoint, here the IPCW weight is 1 / nG(T_i-) in the case of censoring
+        // repeat the logic but for the endpoint, here the IPCW weight is 1 / nH(T_i-) after an observed absorption
         vector<double>& endpoint_ipcw = vimp_oob_endpoint_ipcw[j];
         endpoint_ipcw.resize(tree_oob.size(), 0);
         for (size_t row = 0; row < tree_oob.size(); ++row) {
@@ -952,6 +910,7 @@ void MultistateForest::prepareVIMPBaseline(const string& error_type, const vecto
     }
 
     const size_t num_states = data->getNumberOfStates();
+    const vector<double>& vimp_event_times = positions->grid->event_times;
     const size_t num_vimp_times = vimp_event_times.size();
     vector<double> baseline_scores(ntrees, 0);
     vector<string> tree_errors(ntrees);
@@ -1039,7 +998,7 @@ void MultistateForest::prepareVIMPComputation(size_t feature, const string& erro
     if (feature >= data->getNumberOfFeatures()) {
         throw runtime_error("VIMP feature index is out of range");
     }
-    if (unique_event_times.size() <= 1) {
+    if (num_unique_event_times <= 1) {
         throw runtime_error("Cannot compute multi-state VIMP without observed event times");
     }
     if (!save_predictions) {
@@ -1062,6 +1021,7 @@ double MultistateForest::computeVIMPForLeafAssignments(size_t tree_id, const vec
     // fetch tree and all relevant tree info
     MultistateTree* tree = static_cast<MultistateTree*>(trees[tree_id].get());
     const size_t num_states = data->getNumberOfStates();
+    const vector<double>& vimp_event_times = positions->grid->event_times;
     const size_t num_score_event_times = vimp_event_times.size();
     const size_t no_leaf_cache_id = numeric_limits<size_t>::max();
     vector<size_t>& leaf_cache_ids = vimp_leaf_cache_ids[tree_id];
