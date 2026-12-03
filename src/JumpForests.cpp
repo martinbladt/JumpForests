@@ -2025,8 +2025,8 @@ List JFCppForestErrorSurvivalExternal(List& JFForest) {
       Named("C.error") = c_error,
       Named("IBS.error") = NA_REAL,
       Named("normalised.IBS.error") = NA_REAL,
-      Named("KL.error") = NA_REAL,
-      Named("normalised.KL.error") = NA_REAL
+      Named("IKL.error") = NA_REAL,
+      Named("normalised.IKL.error") = NA_REAL
     );
   }
 
@@ -2049,8 +2049,8 @@ List JFCppForestErrorSurvivalExternal(List& JFForest) {
     Named("C.error") = c_error,
     Named("IBS.error") = ibs.first,
     Named("normalised.IBS.error") = ibs.second,
-    Named("KL.error") = ikl.first,
-    Named("normalised.KL.error") = ikl.second
+    Named("IKL.error") = ikl.first,
+    Named("normalised.IKL.error") = ikl.second
   );
 
   return result;

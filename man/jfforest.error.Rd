@@ -52,10 +52,9 @@ predicted classes in columns.
 concordance; with left truncation, a pair is compared only if the
 longer-lived observation entered before the earlier event time.
 \code{IBS.error} is the integrated Brier score for survival
-probabilities; \code{KL.error} for OOB evaluation, or \code{IKL.error} with new
-data, is the integrated Kullback-Leibler (logarithmic) loss. The
-time-normalised fields are \code{normalised.IBS.error} and
-\code{normalised.KL.error} (OOB) or \code{normalised.IKL.error} (new data).
+probabilities; \code{IKL.error} is the integrated Kullback-Leibler
+(logarithmic) loss. Their time-normalised counterparts are
+\code{normalised.IBS.error} and \code{normalised.IKL.error}.
 \item Multi-state: \code{IBS.error}, \code{IKL.error}, and \code{IS.error} are the integrated
 Brier, Kullback-Leibler, and spherical losses for state occupation
 probabilities, with state weights as specified above. The corresponding

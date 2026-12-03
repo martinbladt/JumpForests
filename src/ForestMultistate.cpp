@@ -51,65 +51,6 @@ double sphericalLossVIMP(const vector<double>& occupation, size_t time_offset, s
     return 1 - reward;
 }
 
-/*
-  VIMP scoring needs a single observed state ID at each time. Sweep each response path directly instead of first creating
-  N*T*S packed indicators and then searching every state entry to recover the one true ID.
-*/
-vector<uint8_t> observedStateIDsVIMP(const Data& data, const MultistatePositions& positions) {
-    const vector<size_t>& response_event_time_ids = positions.response_event_time_ids;
-    const vector<double>& event_times = positions.grid->event_times;
-    const size_t num_event_times = event_times.size();
-    const vector<uint8_t>& states = data.getStates();
-    const vector<size_t>& last_observed_times = data.getLastObservedTimes();
-    const vector<uint8_t>& censoring_states = data.getCensoringStates();
-    const size_t max_response_length = data.getMaxResponseLength();
-    const size_t num_obs = data.getNumberOfObs();
-    const uint8_t missing_state = data.getNumberOfStates();
-    vector<uint8_t> result(num_obs * num_event_times, missing_state);   // num_states is the placeholder value when the event is not observed
-
-    // determine the actual response length from the padded data representation
-    for (size_t i = 0; i < num_obs; ++i) {
-        const size_t response_offset = i * max_response_length;
-        size_t response_length = 1;
-        while (response_length < max_response_length &&
-               states[response_offset + response_length] != 0) {
-            ++response_length;
-        }
-
-        size_t current_state = states[response_offset] - 1;
-        size_t next_response_position = 1;
-
-        // if censoring occurs, determine the id of the censoring time
-        size_t censoring_time_id = num_event_times;
-        if (censoring_states[i] != 0) {
-            censoring_time_id = response_event_time_ids[last_observed_times[i]];
-        }
-        // the state of a left-truncated trajectory is not observed before it enters (entry ID zero without truncation)
-        const size_t entry_time_id = observedEntryEventTimeID(event_times, data.getEntryTime(i),
-                                                              response_event_time_ids[response_offset]);
-
-        // now move forward in the padded representation until the time of the event is found (if censoring has not occured)
-        for (size_t t = entry_time_id; t < num_event_times; ++t) {
-            while (next_response_position < response_length) {
-                const size_t response_index = response_offset + next_response_position;
-                if (states[response_index] == states[response_index - 1]) {
-                    ++next_response_position;
-                    continue;
-                }
-                if (response_event_time_ids[response_index] > t) {
-                    break;
-                }
-                current_state = states[response_index] - 1;
-                ++next_response_position;
-            }
-            if (t < censoring_time_id) {
-                result[i * num_event_times + t] = static_cast<uint8_t>(current_state);
-            }
-        }
-    }
-    return result;
-}
-
 }
 
 // constructor for multi-state forests
@@ -750,7 +691,8 @@ void MultistateForest::prepareVIMPCache() {
       initial distributions and the trapezoidal integration range is now identical for ordinary error and VIMP.
     */
     const vector<double>& vimp_event_times = positions->grid->event_times;
-    vimp_observed_states = observedStateIDsVIMP(*data, *positions);
+    // observed states from the raw response times, as in the ordinary multi-state error
+    vimp_observed_states = observedStateIDsMultistate(*data, vimp_event_times);
 
     // vimp_uncensored[obs] is one when the final state was observed and zero when censoring occurred
     const vector<uint8_t>& censoring_states = data->getCensoringStates();
@@ -775,7 +717,6 @@ void MultistateForest::prepareVIMPCache() {
     // for the subject endpoint T_i, the largest censoring time strictly before T_i gives H(T_i-) (H(0) for an
     // absorption at time zero); recall that pure censoring times are not included in the unique event times
     const vector<double>& times = data->getTimes();
-    const vector<size_t>& response_event_time_ids = positions->response_event_time_ids;
     vector<size_t> endpoint_censoring_ids(num_obs, no_censoring_id);
     vector<unsigned char> endpoint_witnessed(num_obs, 1);
     vimp_first_endpoint_event_ids.resize(num_obs);
@@ -786,8 +727,7 @@ void MultistateForest::prepareVIMPCache() {
         // determine the id of the endpoint
         vimp_first_endpoint_event_ids[obs] = static_cast<size_t>(distance(vimp_event_times.begin(), lower_bound(vimp_event_times.begin(), vimp_event_times.end(), endpoint)));
         // the state is not observed before entry (left truncation), so scoring starts at the first time at or after entry
-        vimp_entry_event_ids[obs] = observedEntryEventTimeID(vimp_event_times, entry_time,
-                                                             response_event_time_ids[obs * data->getMaxResponseLength()]);
+        vimp_entry_event_ids[obs] = observedEntryEventTimeID(vimp_event_times, entry_time);
         // an absorption before entry (an observation entering after time zero in an absorbing state) gets no weight
         endpoint_witnessed[obs] = endpoint > entry_time || endpoint == 0;
         endpoint_censoring_ids[obs] = positions->endpointLeftLimitID(obs, endpoint);

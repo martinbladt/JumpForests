@@ -5,12 +5,16 @@
 #' Fits a single regression, classification, survival, or multi-state tree.
 #'
 #' @param formula Model formula: `y ~ x1 + x2` for regression or classification,
-#'   `Surv(time, status) ~ x1 + x2` for survival (`status = 1` for an event,
-#'   `0` for censoring), `Surv(entry, time, status) ~ x1 + x2` for survival
-#'   data with delayed entry (see the section on left truncation), or
-#'   `MM ~ x1 + x2` for multi-state models. The arguments of `Surv()` are
-#'   column names of `data`, taken in the order of the formula whatever the
-#'   order of the columns; with `~ .`, every other column is a feature. A numeric
+#'   `Surv(time, status) ~ x1 + x2` for survival, `Surv(entry, time, status) ~
+#'   x1 + x2` for survival data with delayed entry (see the section on left
+#'   truncation), or `MM ~ x1 + x2` for multi-state models. The arguments of
+#'   `Surv()` are column names of `data`, taken in the order of the formula
+#'   whatever the order of the columns; with `~ .`, every other column is a
+#'   feature. Survival times must be finite and non-negative. As in
+#'   `survival::Surv()`, the status is numeric `0`/`1` (`1` for an event, `0`
+#'   for censoring), numeric `1`/`2` (`2` for an event; assumed when its largest
+#'   value is `2`), or logical (`TRUE` for an event); missing values and other
+#'   codings, such as factors, are errors. A numeric
 #'   response selects regression; a factor, character, or logical response
 #'   selects classification. Convert numeric class labels to a factor to fit
 #'   a classification tree. Numeric features are treated as continuous;
@@ -253,7 +257,9 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
   # if left hand side is "Surv(time, status)" or "Surv(entry, time, status)", survival
   else if (lhs[1] == "Surv") {
     # the response columns in the order (time, status[, entry]), zero-based for C++
-    response_indices <- parse_surv_response(formula, data, "jftree")
+    response <- parse_surv_response(formula, data, "jftree")
+    response_indices <- response$indices
+    data <- response$data
     inform_survival_left_truncation(data, response_indices)
     # preprocess the entire dataset
     processed_data <- preprocess_data(data)
@@ -615,7 +621,7 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
     stop("new_data is missing column(s): ", paste(missing_columns, collapse = ", "))
   }
   if (tree_list$tree.type == "Survival") {
-    check_survival_new_data(tree_list, new_data, "jftree.error")
+    new_data <- check_survival_new_data(tree_list, new_data, "jftree.error")
   }
 
   # ensures the response and features have the same order as the original dataset
@@ -640,12 +646,16 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #' Fits a random forest for regression, classification, survival, or multi-state data.
 #'
 #' @param formula Model formula: `y ~ x1 + x2` for regression or classification,
-#'   `Surv(time, status) ~ x1 + x2` for survival (`status = 1` for an event,
-#'   `0` for censoring), `Surv(entry, time, status) ~ x1 + x2` for survival
-#'   data with delayed entry (see the section on left truncation), or
-#'   `MM ~ x1 + x2` for multi-state models. The arguments of `Surv()` are
-#'   column names of `data`, taken in the order of the formula whatever the
-#'   order of the columns; with `~ .`, every other column is a feature. A numeric
+#'   `Surv(time, status) ~ x1 + x2` for survival, `Surv(entry, time, status) ~
+#'   x1 + x2` for survival data with delayed entry (see the section on left
+#'   truncation), or `MM ~ x1 + x2` for multi-state models. The arguments of
+#'   `Surv()` are column names of `data`, taken in the order of the formula
+#'   whatever the order of the columns; with `~ .`, every other column is a
+#'   feature. Survival times must be finite and non-negative. As in
+#'   `survival::Surv()`, the status is numeric `0`/`1` (`1` for an event, `0`
+#'   for censoring), numeric `1`/`2` (`2` for an event; assumed when its largest
+#'   value is `2`), or logical (`TRUE` for an event); missing values and other
+#'   codings, such as factors, are errors. A numeric
 #'   response selects regression; a factor, character, or logical response
 #'   selects classification. Convert numeric class labels to a factor to fit
 #'   a classification forest. Numeric features are treated as continuous;
@@ -941,7 +951,9 @@ jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry 
   # if left hand side is "Surv(time, status)" or "Surv(entry, time, status)", survival
   else if (lhs[1] == "Surv") {
     # the response columns in the order (time, status[, entry]), zero-based for C++
-    response_indices <- parse_surv_response(formula, data, "jfforest")
+    response <- parse_surv_response(formula, data, "jfforest")
+    response_indices <- response$indices
+    data <- response$data
     inform_survival_left_truncation(data, response_indices)
     processed_data <- preprocess_data(data)
 
@@ -1178,7 +1190,8 @@ validate_supplied_initial_distribution <- function(initial_distribution, num_sta
 # Parses the survival response of a formula: Surv(time, status), or Surv(entry, time, status) for left-truncated data
 # (the counting-process form: an observation entering at time `entry` is at risk on (entry, time]). The arguments must
 # name columns of data and are taken in the order of the formula, whatever the order of the columns in data. Returns
-# the zero-based column indices in the order (time, status[, entry]) used by the C++ code.
+# the zero-based column indices in the order (time, status[, entry]) used by the C++ code and data with the status
+# coded 0/1 (see validate_surv_response).
 parse_surv_response <- function(formula, data, caller) {
   fail <- function(...) stop(caller, "(): ", ..., call. = FALSE)
   arguments <- as.list(formula[[2]])[-1]
@@ -1199,9 +1212,52 @@ parse_surv_response <- function(formula, data, caller) {
   }
   if (length(columns) == 3) {
     columns <- columns[c(2, 3, 1)]
-    validate_surv_entry(data[[columns[1]]], data[[columns[3]]], caller)
   }
-  match(columns, names(data)) - 1
+  data <- validate_surv_response(data, columns, caller)
+  list(indices = match(columns, names(data)) - 1, data = data)
+}
+
+# Validates the survival response columns of data, named in the order (time, status[, entry]), and returns data with
+# the status coded 0 (censored) / 1 (event) as in survival::Surv: a logical status is TRUE for an event, and a numeric
+# status is coded 0/1 or 1/2 (1/2 if its largest value is 2, with 2 for an event). A numeric 0/1 status is returned
+# unchanged.
+validate_surv_response <- function(data, columns, caller) {
+  time <- data[[columns[1]]]
+  if (!is.numeric(time) || any(!is.finite(time)) || any(time < 0)) {
+    stop(caller, "(): the survival times (column `", columns[1], "`) must be finite and non-negative.", call. = FALSE)
+  }
+  data[[columns[2]]] <- normalise_surv_status(data[[columns[2]]], columns[2], caller)
+  if (length(columns) == 3) {
+    validate_surv_entry(time, data[[columns[3]]], caller)
+  }
+  data
+}
+
+# The status of survival data coded 0 (censored) / 1 (event), see validate_surv_response.
+normalise_surv_status <- function(status, column, caller) {
+  fail <- function(...) {
+    stop(caller, "(): the status (column `", column, "`) ", ..., " It must be coded 0/1 (1 = event), 1/2 (2 = event) ",
+         "or as a logical (TRUE = event).", call. = FALSE)
+  }
+  if (is.logical(status)) {
+    if (anyNA(status)) {
+      fail("must not be missing.")
+    }
+    return(as.numeric(status))
+  }
+  if (!is.numeric(status) || !is.null(dim(status))) {
+    fail("is neither numeric nor logical.")
+  }
+  if (anyNA(status)) {
+    fail("must not be missing.")
+  }
+  if (length(status) > 0 && max(status) == 2) {
+    status <- status - 1
+  }
+  if (any(status != 0 & status != 1)) {
+    fail("contains values other than those of a status coding.")
+  }
+  status
 }
 
 # Validates the entry times of left-truncated survival data: an observation is at risk on (entry, time].
@@ -1228,14 +1284,16 @@ inform_survival_left_truncation <- function(data, response_indices) {
   }
 }
 
-# Validates the entry times of new survival data for prediction errors, and warns when exactly one of the training and
-# evaluation data is left-truncated (see warn_entry_mismatch).
+# Validates the survival response of new data for prediction errors (see validate_surv_response), warns when exactly
+# one of the training and evaluation data is left-truncated (see warn_entry_mismatch), and returns new_data with the
+# status coded 0/1.
 check_survival_new_data <- function(model, new_data, caller) {
   response <- model$response.names
+  new_data <- validate_surv_response(new_data, response, caller)
   if (length(response) == 3) {
-    validate_surv_entry(new_data[[response[1]]], new_data[[response[3]]], caller)
     warn_entry_mismatch(model, list(left_truncated = any(new_data[[response[3]]] > 0)), caller)
   }
+  new_data
 }
 
 # Informs about consequences of the entry times when fitting a multi-state model.
@@ -1544,10 +1602,9 @@ jfforest.predict <- function(forest_list, new_data = NULL, compute_censoring = F
 #'     concordance; with left truncation, a pair is compared only if the
 #'     longer-lived observation entered before the earlier event time.
 #'     `IBS.error` is the integrated Brier score for survival
-#'     probabilities; `KL.error` for OOB evaluation, or `IKL.error` with new
-#'     data, is the integrated Kullback-Leibler (logarithmic) loss. The
-#'     time-normalised fields are `normalised.IBS.error` and
-#'     `normalised.KL.error` (OOB) or `normalised.IKL.error` (new data).
+#'     probabilities; `IKL.error` is the integrated Kullback-Leibler
+#'     (logarithmic) loss. Their time-normalised counterparts are
+#'     `normalised.IBS.error` and `normalised.IKL.error`.
 #'   * Multi-state: `IBS.error`, `IKL.error`, and `IS.error` are the integrated
 #'     Brier, Kullback-Leibler, and spherical losses for state occupation
 #'     probabilities, with state weights as specified above. The corresponding
@@ -1577,7 +1634,7 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
       # if the errors are already computed and saved, simply return them, otherwise compute them from scratch
       if (!is.null(forest_list$C.error)) {
         return(list("C.error" = forest_list$C.error, "IBS.error" = forest_list$ibs, "normalised.IBS.error" = forest_list$ibs.normalised,
-                    "KL.error" = forest_list$ikl, "normalised.KL.error" = forest_list$ikl.normalised))
+                    "IKL.error" = forest_list$ikl, "normalised.IKL.error" = forest_list$ikl.normalised))
       } else {
         JFCppForestPredictTraining(forest_list)                  # compute predictions from scratch
         result <- JFCppForestErrorSurvivalExternal(forest_list)  # use just computed predictions to compute errors
@@ -1645,7 +1702,7 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
     stop("new_data is missing column(s): ", paste(missing_columns, collapse = ", "))
   }
   if (forest_list$tree.type == "Survival") {
-    check_survival_new_data(forest_list, new_data, "jfforest.error")
+    new_data <- check_survival_new_data(forest_list, new_data, "jfforest.error")
   }
 
   # ensures the response and features have the same order as the original dataset

@@ -1681,78 +1681,82 @@ size_t MultistatePositions::endpointLeftLimitID(size_t observation, double endpo
 
 /*
   the first event time at which the state of a trajectory is observed: zero for an entry at time zero and otherwise the
-  first event time at or after the entry time L, since the state at entry is recorded. response_entry_id is the entry
-  ID of computeResponseEventTimeIDsMultistate (the first time after L, at which the trajectory joins the risk sets),
-  which thinning can move back to the first binned transition; the observed state then starts there as well
+  first event time at or after the entry time L, since the state at entry is recorded
 */
-size_t observedEntryEventTimeID(const vector<double>& unique_event_times, double entry_time, size_t response_entry_id) {
+size_t observedEntryEventTimeID(const vector<double>& event_times, double entry_time) {
     if (entry_time <= 0) {
         return 0;
     }
-    size_t first_at_or_after = static_cast<size_t>(
-        lower_bound(unique_event_times.begin(), unique_event_times.end(), entry_time) - unique_event_times.begin());
-    return min(first_at_or_after, response_entry_id);
+    return static_cast<size_t>(lower_bound(event_times.begin(), event_times.end(), entry_time) - event_times.begin());
 }
 
 /*
-  computes the observed state directly from each response path. The generic Data implementation reconstructs dense jump,
-  cumulative-jump, at-risk and censoring arrays for every observation; scoring only needs one true state bit at each time.
+  the observed state ID of every response path at every event time, num_states where the state is not observed.
+  Scoring reads the raw response times and not their grid IDs (computeResponseEventTimeIDsMultistate), which serve the
+  estimation: these move a transition after the last grid time back onto the grid (e.g. in new data) and keep the
+  transitions of a path on distinct grid times (thinning, transitions at the same time). Here the state at event time t
+  is the state after every transition at or before t, as for the inverse probability of observation weights
+  (computeIPCWMultistate). It is observed from the first event time at or after the entry time and, for a censored
+  path, up to the last event time at or before the censoring time
 */
-vector<bool> computeStateIndicatorsMultistate(const Data& data, const MultistatePositions& positions) {
-    const vector<size_t>& response_event_time_ids = positions.response_event_time_ids;
-    const vector<double>& unique_event_times = positions.grid->event_times;
-    const size_t num_unique_event_times = unique_event_times.size();
+vector<uint8_t> observedStateIDsMultistate(const Data& data, const vector<double>& event_times) {
+    const vector<double>& times = data.getTimes();
     const vector<uint8_t>& states = data.getStates();
     const vector<size_t>& last_observed_times = data.getLastObservedTimes();
     const vector<uint8_t>& censoring_states = data.getCensoringStates();
-    size_t max_response_length = data.getMaxResponseLength();
-    size_t num_states = data.getNumberOfStates();
-    size_t num_obs = data.getNumberOfObs();
+    const size_t max_response_length = data.getMaxResponseLength();
+    const size_t num_obs = data.getNumberOfObs();
+    const size_t num_event_times = event_times.size();
+    const uint8_t missing_state = data.getNumberOfStates();
+    vector<uint8_t> result(num_obs * num_event_times, missing_state);
 
-    if (response_event_time_ids.size() != states.size()) {
-        throw invalid_argument("Response event-time IDs do not match the multi-state response data");
-    }
-
-    vector<bool> result(num_obs * num_unique_event_times * num_states, false);
     for (size_t i = 0; i < num_obs; ++i) {
-        // first determine the actual length of the observation
-        size_t response_offset = i * max_response_length;
+        // determine the actual response length from the padded data representation
+        const size_t response_offset = i * max_response_length;
         size_t response_length = 1;
         while (response_length < max_response_length && states[response_offset + response_length] != 0) {
             ++response_length;
         }
 
-        // determine the id of the censoring time (= num_unique_event_times for no censoring)
-        size_t current_state = states[response_offset] - 1;
-        size_t next_response_position = 1;
-        size_t censoring_time_id = num_unique_event_times;
+        // the state of a censored path is observed up to the last event time at or before the censoring time
+        size_t end_id = num_event_times;
         if (censoring_states[i] != 0) {
-            censoring_time_id = response_event_time_ids[last_observed_times[i]];
+            const double censoring_time = times[last_observed_times[i]];
+            end_id = static_cast<size_t>(
+                upper_bound(event_times.begin(), event_times.end(), censoring_time) - event_times.begin());
         }
-        // the state of a left-truncated trajectory is not observed before it enters (entry ID zero without truncation)
-        size_t entry_time_id = observedEntryEventTimeID(unique_event_times, data.getEntryTime(i),
-                                                        response_event_time_ids[response_offset]);
 
-        // for every unique event time, determine the state indicator
-        for (size_t t = entry_time_id; t < num_unique_event_times; ++t) {
-            // transitions at t change the observed state at t, while a repeated final state only marks censoring
+        uint8_t current_state = states[response_offset] - 1;
+        size_t next_response_position = 1;
+        // the state of a left-truncated trajectory is not observed before it enters
+        for (size_t t = observedEntryEventTimeID(event_times, data.getEntryTime(i)); t < end_id; ++t) {
+            // transitions at or before t change the observed state at t, while a repeated final state only marks censoring
             while (next_response_position < response_length) {
-                size_t response_index = response_offset + next_response_position;
+                const size_t response_index = response_offset + next_response_position;
                 if (states[response_index] == states[response_index - 1]) {
                     ++next_response_position;
                     continue;
                 }
-                if (response_event_time_ids[response_index] > t) {
+                if (times[response_index] > event_times[t]) {
                     break;
                 }
                 current_state = states[response_index] - 1;
                 ++next_response_position;
             }
+            result[i * num_event_times + t] = current_state;
+        }
+    }
+    return result;
+}
 
-            // if no censoring has occured, update the state indicator
-            if (t < censoring_time_id) {
-                result[(i * num_unique_event_times + t) * num_states + current_state] = true;
-            }
+// one true state indicator at each observed time (see observedStateIDsMultistate), flattened as (observation, time, state)
+vector<bool> computeStateIndicatorsMultistate(const Data& data, const MultistatePositions& positions) {
+    const size_t num_states = data.getNumberOfStates();
+    const vector<uint8_t> observed_states = observedStateIDsMultistate(data, positions.grid->event_times);
+    vector<bool> result(observed_states.size() * num_states, false);
+    for (size_t index = 0; index < observed_states.size(); ++index) {
+        if (observed_states[index] < num_states) {
+            result[index * num_states + observed_states[index]] = true;
         }
     }
     return result;

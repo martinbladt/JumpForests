@@ -298,7 +298,9 @@ vector<double> uniqueCensoringTimesMultistate(const vector<double>& unique_event
                                               const vector<size_t>& last_observed_times, size_t max_response_length = 0);
 vector<size_t> computeResponseEventTimeIDsMultistate(const vector<double>& unique_event_times, const vector<double>& times,
                                                      const vector<uint8_t>& states, uint8_t max_response_length);
-size_t observedEntryEventTimeID(const vector<double>& unique_event_times, double entry_time, size_t response_entry_id);
+size_t observedEntryEventTimeID(const vector<double>& event_times, double entry_time);
+// the observed state of each path at each event time, from the raw response times (num_states where unobserved)
+vector<uint8_t> observedStateIDsMultistate(const Data& data, const vector<double>& event_times);
 // positions are those of data on the grids of the fitted model (as for the two functions below)
 vector<bool> computeStateIndicatorsMultistate(const Data& data, const MultistatePositions& positions);
 

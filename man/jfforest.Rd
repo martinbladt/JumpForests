@@ -31,12 +31,15 @@ jfforest(
 }
 \arguments{
 \item{formula}{Model formula: \code{y ~ x1 + x2} for regression or classification,
-\code{Surv(time, status) ~ x1 + x2} for survival (\code{status = 1} for an event,
-\code{0} for censoring), \code{Surv(entry, time, status) ~ x1 + x2} for survival
-data with delayed entry (see the section on left truncation), or
-\code{MM ~ x1 + x2} for multi-state models. The arguments of \code{Surv()} are
-column names of \code{data}, taken in the order of the formula whatever the
-order of the columns; with \code{~ .}, every other column is a feature. A numeric
+\code{Surv(time, status) ~ x1 + x2} for survival, \code{Surv(entry, time, status) ~ x1 + x2} for survival data with delayed entry (see the section on left
+truncation), or \code{MM ~ x1 + x2} for multi-state models. The arguments of
+\code{Surv()} are column names of \code{data}, taken in the order of the formula
+whatever the order of the columns; with \code{~ .}, every other column is a
+feature. Survival times must be finite and non-negative. As in
+\code{survival::Surv()}, the status is numeric \code{0}/\code{1} (\code{1} for an event, \code{0}
+for censoring), numeric \code{1}/\code{2} (\code{2} for an event; assumed when its largest
+value is \code{2}), or logical (\code{TRUE} for an event); missing values and other
+codings, such as factors, are errors. A numeric
 response selects regression; a factor, character, or logical response
 selects classification. Convert numeric class labels to a factor to fit
 a classification forest. Numeric features are treated as continuous;
