@@ -137,3 +137,7 @@ testForestLeafIDs <- function(JFForest) {
     .Call(`_JumpForests_testForestLeafIDs`, JFForest)
 }
 
+testSetErrorBlockRows <- function(rows) {
+    .Call(`_JumpForests_testSetErrorBlockRows`, rows)
+}
+

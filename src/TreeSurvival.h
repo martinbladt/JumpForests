@@ -2,6 +2,7 @@
 #define TREE_SURVIVAL_H
 
 #include "Tree.h"
+#include <functional>
 
 /*
   The positions of left-truncated survival data on the time grids, computed once and shared by the trees of a forest
@@ -29,6 +30,67 @@ vector<double> survivalCensoringTimes(const Data& data);
 
 // the entry times of left-truncated survival data, and an empty vector without left truncation
 vector<double> survivalEntryTimes(const Data& data);
+
+/*
+  The survival errors are computed a block of observations at a time: computeErrorPredictions of a tree or forest passes
+  the predictions of observations begin, ..., end - 1 to a SurvivalErrorBlockConsumer, block after block in order of the
+  observations, which scores them (see SurvivalScoreAccumulator). For each observation, row after row, a block holds the
+  cumulative hazards at the event times (the uncensored times of the fitted grid), and if censoring curves are requested
+  (otherwise censoring and censoring_before are null) its censoring curve at the same times and the left limit of the
+  curve at its own time. With left truncation, the censoring curve is the estimated probability of being under
+  observation. The memory of the errors therefore does not grow with the number of observations.
+*/
+using SurvivalErrorBlockConsumer = std::function<void(size_t begin, size_t end, const double* chf,
+                                                      const double* censoring, const double* censoring_before)>;
+
+/*
+  Scores the survival predictions of observations 0, 1, ..., num_obs - 1, added in this order, for the C-index and, if
+  compute_scores, the Brier and Kullback-Leibler scores at the event times. times, ind and entry_times (empty without
+  left truncation) are those of the scored observations and must outlive the accumulator. An observation i with time
+  X_i and status d_i gets the inverse probability of censoring weight 1 / (n G_i(X_i-)) at the event times t >= X_i if
+  d_i = 1 and 1 / (n G_i(t)) at the event times t < X_i, where G_i is its censoring curve, and no weight at other times,
+  before its entry time or where its curve is not positive (or unavailable). The predicted survival curve is the
+  product-integral of its cumulative hazard. The scores add the observations in order, so they do not depend on the
+  blocks.
+*/
+class SurvivalScoreAccumulator {
+public:
+  SurvivalScoreAccumulator(const vector<double>& event_times, const vector<double>& times, const vector<double>& ind,
+                           const vector<double>& entry_times, bool compute_scores);
+  // adds observation i (the next one), with num_event_times values in chf and, if scores are computed, in censoring
+  void add(size_t i, const double* chf, const double* censoring, double censoring_before);
+  size_t numberScored() const {
+    return next_observation;
+  }
+  bool scoresComputed() const {
+    return compute_scores;
+  }
+  // the sums of the cumulative hazards of the observations, which the C-index compares
+  const vector<double>& outcomes() const {
+    return outcome_values;
+  }
+  // 1 - Harrell's C-index (see computeConcordanceIndex); needs all observations
+  double concordanceError() const;
+  const vector<double>& brier() const {
+    return brier_scores;
+  }
+  const vector<double>& kl() const {
+    return kl_scores;
+  }
+private:
+  const vector<double>& event_times;
+  const vector<double>& times;
+  const vector<double>& ind;
+  const vector<double>& entry_times;
+  const bool compute_scores;
+  const size_t num_obs;
+  size_t next_observation = 0;
+  vector<double> outcome_values;
+  vector<double> brier_scores;
+  vector<double> kl_scores;
+  vector<double> weights;                 // workspaces for one observation
+  vector<double> survival;
+};
 
 class SurvivalTree : public Tree {
 public:
@@ -72,6 +134,13 @@ public:
 
   vector<double> computePredictions(const Data& new_data);
   pair<vector<double>, vector<double>> computePredictionsCensoring(const Data& new_data);
+  /*
+    the predictions needed by the errors (see SurvivalErrorBlockConsumer) of the training data (new_data is null), from
+    the leaf of every training observation saved while growing, or of new_data. The censoring curves are those of the
+    leaves on the censoring grid, at the event times and just before the observed times, so they must have been
+    computed (see computeCensoringKMLazy) if compute_censoring
+  */
+  void computeErrorPredictions(const Data* new_data, bool compute_censoring, const SurvivalErrorBlockConsumer& consume);
   void computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index);
   void computeCensoringKMLazy();
   void prepareSurvivalProbabilities();
@@ -206,22 +275,6 @@ vector<size_t> computeRemovalTimeIDs(const Data& data, const vector<double>& uni
                                      const vector<size_t>& response_event_time_ids);
 vector<size_t> computeResponseEventTimeIDs(const vector<double>& unique_event_times, const vector<double>& times);
 vector<size_t> computeTrueEventTimeIDs(const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids, const vector<double>& ind);
-vector<double> computeOutcomes(const NumericMatrix& predictions); // for error computation
-vector<double> computeOutcomes(const vector<double>& predictions, size_t num_unique_event_times);
-// entry_times (empty without left truncation) gives zero weight before each observation's entry time
-vector<double> computeIPCW(const vector<double>& ind, const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
-                           const NumericMatrix& KM_cens, const vector<double>& times, const vector<size_t>& last_observed_time_ids = {},
-                           const vector<double>& censoring_times = {}, const vector<double>& censoring_before_event = {},
-                           const vector<double>& entry_times = {});
-vector<double> computeBrierScore(const vector<double>& times, const vector<double>& weights, const vector<double>& unique_event_times, const NumericMatrix& KM_pred);
-vector<double> computeKLScore(const vector<double>& times, const vector<double>& weights, const vector<double>& unique_event_times, const NumericMatrix& KM_pred);
-vector<double> computeIPCWCpp(const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times,
-                              const vector<size_t>& response_event_time_ids, const vector<double>& KM_cens,
-                              vector<size_t> obs_indices = {}, const vector<size_t>& last_observed_time_ids = {},
-                              const vector<double>& censoring_times = {}, const vector<double>& censoring_before_event = {},
-                              const vector<double>& entry_times = {});
-vector<double> computeBrierScoreCpp(const vector<double>& times, const vector<double>& weights, const vector<double>& unique_event_times, const vector<double>& KM_pred);
-vector<double> computeKLScoreCpp(const vector<double>& times, const vector<double>& weights, const vector<double>& unique_event_times, const vector<double>& KM_pred);
 double probabilityForLogScore(double probability);
 pair<double, double> computeIntegratedScore(const vector<double>& score, const vector<double>& unique_event_times, bool multi_state = false);
 vector<double> KaplanMeier(const vector<double>& na, size_t num_estimators = 1);

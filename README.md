@@ -113,7 +113,7 @@ component_forest <- jfforest(MM ~ ., data = jump_data, feature_data = feature_da
 weights <- jfforest.weights(component_forest)   # the OOB forest weights, one row per positive weight
 ```
 
-The trees are the same under both aggregations, a forest of one tree predicts the same, and variable importance, which is computed tree by tree, does not depend on the aggregation. `jfforest.weights` returns the out-of-bag weights of the training observations (used by the out-of-bag predictions and errors), the weights of all trees (`oob = FALSE`), or the weights of new observations.
+The trees are the same under both aggregations, a forest of one tree predicts the same, and variable importance, which is computed tree by tree, does not depend on the aggregation. `jfforest.weights` returns the out-of-bag weights of the training observations (used by the out-of-bag predictions and errors), the weights of all trees (`oob = FALSE`), or the weights of new observations. Under both aggregations, the survival and multi-state errors (`jfforest.error`, `jftree.error`) are computed a block of observations at a time, without a matrix of predictions for all observations.
 
 For more in-depth examples of how to use the package for multi-state models, see [Example.html](Example/Example.html) or [Example.rmd](Example/Example.rmd).
 

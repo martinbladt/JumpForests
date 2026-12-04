@@ -67,7 +67,9 @@ follows its power: real for \eqn{\xi \le 0}, non-negative counts at
 choose \code{"logrank"} (default), \code{"gehan"}, \code{"taroneware"}, \code{"approxlogrank"},
 \code{"conserve"}, \code{"petoprentice"} or \code{"flemingharrington"}. Choosing \code{"flemingharrington"}
 allows for specifying the weights, see the options \code{"fh_weights_a"} and
-\code{"fh_weights_b"}.}
+\code{"fh_weights_b"}. For survival and multi-state models, a split whose
+log-rank type statistic is zero, showing no difference between the
+daughters, is not made.}
 
 \item{mtry}{Number of randomly selected candidate features at each split.
 \code{NULL} uses \code{ceiling(sqrt(p))}, where \code{p} is the number of features.}
@@ -85,7 +87,9 @@ Defaults to 10; fewer candidates are used if fewer distinct splits exist.}
 
 \item{honest}{Whether to split the observations into approximately equal
 sets for choosing splits and estimating leaf predictions. Defaults to
-\code{FALSE}, which uses the same observations for both tasks.}
+\code{FALSE}, which uses the same observations for both tasks. For survival and
+multi-state trees, a split that would leave a leaf without estimation
+observations is not made.}
 
 \item{seed}{Random seed. \code{NULL} draws a seed using R's current random-number
 state; supply a seed for reproducible fitting.}

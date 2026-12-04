@@ -33,6 +33,11 @@ public:
   // populates terminal nodes with censoring estimators after fitting
   void computePredictionsCensoring();
   /*
+    the predictions needed by the errors (see SurvivalErrorBlockConsumer) of the training data (new_data is null: the OOB
+    estimates) or of new_data, a block of observations at a time
+  */
+  void computeErrorPredictions(const Data* new_data, bool compute_censoring, const SurvivalErrorBlockConsumer& consume);
+  /*
     component aggregation: the leaf curves needed by the tree-by-tree variable importance are computed from the leaf
     memberships on request and released afterwards (both do nothing for estimator aggregation)
   */
@@ -66,8 +71,16 @@ private:
   void componentChf(const ComponentWeights& weights, ComponentWorkspace& workspace, double* result) const;
   bool collectAncestorWeights(ComponentWorkspace& workspace) const;
   void componentCensoringCurve(ComponentWorkspace& workspace) const;
+  void prepareComponentWorkers(size_t num_obs, vector<ComponentWorkspace>& workspaces,
+                               vector<vector<size_t>>& leaf_workspaces) const;
+  void componentRows(const Data* new_data, size_t begin, size_t end, const double* before_times,
+                     vector<ComponentWorkspace>& workspaces, vector<vector<size_t>>& leaf_workspaces,
+                     double* predictions, double* oob_predictions, double* censoring, double* censoring_before) const;
   vector<vector<double>> computeComponentPredictions(const Data* new_data, bool compute_censoring,
                                                      const vector<double>* evaluation_times);
+  // estimator aggregation: the averaged estimates of observations begin, ..., end - 1 (see the definition)
+  void averageRows(const Data* new_data, size_t begin, size_t end, const double* before_times, double* predictions,
+                   double* oob_predictions, double* censoring, double* censoring_before) const;
   void clearVIMPCache();
 
   // quantities of interest specific to survival forests

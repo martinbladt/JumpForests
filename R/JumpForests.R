@@ -44,7 +44,9 @@
 #'   choose `"logrank"` (default), `"gehan"`, `"taroneware"`, `"approxlogrank"`,
 #'   `"conserve"`, `"petoprentice"` or `"flemingharrington"`. Choosing `"flemingharrington"`
 #'   allows for specifying the weights, see the options `"fh_weights_a"` and
-#'   `"fh_weights_b"`.
+#'   `"fh_weights_b"`. For survival and multi-state models, a split whose
+#'   log-rank type statistic is zero, showing no difference between the
+#'   daughters, is not made.
 #' @param splitrule_par Numeric scalar for parameterised regression rules:
 #'   negative-binomial size \eqn{k > 0} (default 1), Tweedie power
 #'   \eqn{\xi \le 0} or \eqn{\xi \ge 1}, or Huber threshold
@@ -62,7 +64,9 @@
 #'   Defaults to 10; fewer candidates are used if fewer distinct splits exist.
 #' @param honest Whether to split the observations into approximately equal
 #'   sets for choosing splits and estimating leaf predictions. Defaults to
-#'   `FALSE`, which uses the same observations for both tasks.
+#'   `FALSE`, which uses the same observations for both tasks. For survival and
+#'   multi-state trees, a split that would leave a leaf without estimation
+#'   observations is not made.
 #' @param seed Random seed. `NULL` draws a seed using R's current random-number
 #'   state; supply a seed for reproducible fitting.
 #' @param num_event_times Maximum number of times in the prediction grid for
@@ -540,6 +544,8 @@ jftree.predict <- function(tree_list, new_data = NULL, compute_censoring = FALSE
 #'   `new_data`, predictions and errors are computed on those observations.
 #'   Survival and multi-state probability scores account for censoring using
 #'   inverse censoring probability weights estimated by the fitted tree.
+#'   Survival and multi-state errors are computed a block of observations at a
+#'   time, without a matrix of predictions for all observations.
 #'
 #'   For left-truncated data, the weights are inverse probabilities of being
 #'   observed, as described in the section on left truncation in [jftree()];
@@ -735,7 +741,9 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   choose `"logrank"` (default), `"gehan"`, `"taroneware"`, `"approxlogrank"`,
 #'   `"conserve"`, `"petoprentice"` or `"flemingharrington"`. Choosing `"flemingharrington"`
 #'   allows for specifying the weights, see the options `"fh_weights_a"` and
-#'   `"fh_weights_b"`.
+#'   `"fh_weights_b"`. For survival and multi-state models, a split whose
+#'   log-rank type statistic is zero, showing no difference between the
+#'   daughters, is not made.
 #' @param splitrule_par Numeric scalar for parameterised regression rules:
 #'   negative-binomial size \eqn{k > 0} (default 1), Tweedie power
 #'   \eqn{\xi \le 0} or \eqn{\xi \ge 1}, or Huber threshold
@@ -756,7 +764,9 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #' @param honest Whether to use separate sets for choosing splits and
 #'   estimating leaf predictions, each approximately half of the tree's
 #'   sample. Defaults to `FALSE`, which uses the same observations for both
-#'   tasks. See `double_bootstrap` for how these sets are sampled.
+#'   tasks. See `double_bootstrap` for how these sets are sampled. For survival
+#'   and multi-state trees, a split that would leave a leaf without estimation
+#'   observations is not made.
 #' @param swr Whether to sample with replacement. Defaults to `FALSE`.
 #' @param sample_rate Fraction of observations sampled for each tree, in
 #'   `(0, 1]`. `NULL` uses 0.7 without replacement (`swr = FALSE`) and 1 with
@@ -826,10 +836,7 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   \eqn{c_{ib}(x)}{c_ib(x)} the number of times `i` belongs to the estimation
 #'   sample of that leaf (its holdout sample for honest trees, with bootstrap
 #'   multiplicities) and \eqn{|L_b(x)|}{|L_b(x)|} the size of that sample, so the
-#'   weights sum to one (a leaf of an honest survival tree may have an empty
-#'   estimation sample, and such trees are left out of `B`, whereas
-#'   `aggregation = "estimator"` averages in the zero cumulative hazard of the
-#'   empty leaf). The forest estimators are the leaf estimators of the
+#'   weights sum to one. The forest estimators are the leaf estimators of the
 #'   weighted sample: the Nelson--Aalen increments
 #'   \eqn{\sum_i w_i dN_{ijk}(t) / \sum_i w_i Y_{ij}(t)}{sum_i w_i dN_ijk(t) / sum_i w_i Y_ij(t)}
 #'   for the transitions from state `j` to `k` (or the deaths of survival data),
@@ -1156,6 +1163,10 @@ jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry 
                             state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution,
                             component_aggregation)
     inform_left_truncation(jump, initial_distribution)
+    if (!save_predictions) {
+      # the OOB errors computed on request use the weights supplied here, as eager fitting does
+      result$state.weights <- state_weights
+    }
     result$categorical.levels <- processed_data$categorical_levels
     result$predictions <- as_jf_multistate_predictions(result$predictions, result$unique.event.times, result$num.states)
     result$oob.predictions <- as_jf_multistate_predictions(result$oob.predictions, result$unique.event.times, result$num.states)
@@ -1679,10 +1690,12 @@ jfforest.predict <- function(forest_list, new_data = NULL, compute_censoring = F
 #'   Required only for evaluating multi-state models on new data; defaults
 #'   to `NULL`.
 #' @param state_weights Multi-state error weights as described in [jfforest()].
-#'   Without new data, `NULL` returns stored OOB errors when available,
-#'   retaining the weights used during fitting. Supplying weights recomputes
-#'   the OOB errors with those weights. With new data, or when OOB errors must
-#'   first be computed, `NULL` uses the loss-specific defaults.
+#'   Without new data, `NULL` gives the OOB errors with the weights used
+#'   during fitting (stored, or computed on request for a forest fitted with
+#'   `save_predictions = FALSE`), and supplied weights recompute the OOB errors
+#'   with those weights; the forest and its stored errors are not changed.
+#'   With new data, `NULL` uses the loss-specific defaults, regardless of the
+#'   weights used during fitting.
 #'
 #' @details Without `new_data`, this function returns OOB errors, computing
 #'   deferred survival or multi-state errors when needed. With `new_data`,
@@ -1690,6 +1703,9 @@ jfforest.predict <- function(forest_list, new_data = NULL, compute_censoring = F
 #'   Survival and multi-state probability scores account for censoring using
 #'   inverse censoring probability weights. Training errors use OOB censoring
 #'   estimates; new-data errors use censoring estimates from all trees.
+#'   Survival and multi-state errors are computed a block of observations at a
+#'   time, without a matrix of predictions for all observations, and computing
+#'   errors does not change the forest.
 #'
 #'   For left-truncated data, the weights are inverse probabilities of being
 #'   observed, as described in the section on left truncation in [jfforest()];
@@ -1764,9 +1780,8 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
         return(list("C.error" = forest_list$C.error, "IBS.error" = forest_list$ibs, "normalised.IBS.error" = forest_list$ibs.normalised,
                     "IKL.error" = forest_list$ikl, "normalised.IKL.error" = forest_list$ikl.normalised))
       } else {
-        JFCppForestPredictTraining(forest_list)                  # compute predictions from scratch
-        result <- JFCppForestErrorSurvivalExternal(forest_list)  # use just computed predictions to compute errors
-        return(result)
+        # compute the errors from the forest, a block of observations at a time (forest_list is not changed)
+        return(JFCppForestErrorSurvivalExternal(forest_list))
       }
     }
     if (forest_list$tree.type == "Multi-state") {
@@ -1779,6 +1794,10 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
                     "IS.error" = forest_list$is,
                     "normalised.IS.error" = forest_list$is.normalised))
       } else {
+        # errors computed on request use the weights supplied when fitting, as the stored errors do
+        if (is.null(state_weights)) {
+          state_weights <- forest_list$state.weights
+        }
         if (is.null(state_weights)) {
           state_weights <- numeric(0)
         }
@@ -1964,10 +1983,8 @@ jfforest.vimp <- function(forest_list, feature = NULL, seed = NULL, method = "pe
 #'   bootstrap multiplicities) and \eqn{|L_b(x)|}{|L_b(x)|} the size of that
 #'   sample. The weights of an observation sum to one, and the predictions of
 #'   the forest are the leaf estimators of the weighted sample (see the section
-#'   on aggregation in [jfforest()]). A leaf of an honest survival tree may have
-#'   an empty estimation sample; such trees are left out of `B`. A training
-#'   observation without out-of-bag trees has no out-of-bag weights, and an
-#'   observation whose leaves all have empty estimation samples has no weights.
+#'   on aggregation in [jfforest()]). A training observation without out-of-bag
+#'   trees has no out-of-bag weights.
 #'
 #' @return A data.frame with one row for every positive weight, sorted by `row`
 #'   and `observation`: `row` is the observation `x` (a row of the training

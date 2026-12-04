@@ -261,41 +261,26 @@ void SurvivalForest::clearVIMPCache() {
 }
 
 /*
-
-Computes all predictions, both in-bag and OOB. The first two flattened vectors are the in-bag and OOB
-Nelson-Aalen estimators. If compute_censoring = true, the third vector contains the OOB KM censoring
-estimators and the fourth contains the corresponding left limits at the observed event times. With left
-truncation, these are the estimated probabilities of being under observation, and a leaf curve which is
-unavailable (NaN) at a time is left out of the average at that time
-
+  The estimator-aggregated estimates of observations begin, ..., end - 1, written to rows i - begin of the outputs (each
+  row num_unique_event_times values; one value per observation for censoring_before); a null output is not computed.
+  For the training data (new_data is null): the cumulative hazards averaged over all trees (predictions) and over the
+  OOB trees (oob_predictions), and the OOB censoring curves at the event times (censoring) and just before
+  before_times[i] (censoring_before), all zero for an observation without OOB trees. For new data: the averages over all
+  trees. With left truncation, the censoring curves are the estimated probabilities of being under observation, and a
+  leaf curve which is unavailable (NaN) at a time is left out of the average at that time
 */
-
-vector<vector<double>> SurvivalForest::computePredictions(bool compute_censoring) {
-    if (component_aggregation) {
-        return computeComponentPredictions(nullptr, compute_censoring, nullptr);
+void SurvivalForest::averageRows(const Data* new_data, size_t begin, size_t end, const double* before_times,
+                                 double* predictions, double* oob_predictions, double* censoring,
+                                 double* censoring_before) const {
+    const bool training = new_data == nullptr;
+    const bool compute_censoring = censoring != nullptr;
+    const bool compute_before = censoring_before != nullptr;
+    if (compute_before && (!compute_censoring || before_times == nullptr)) {
+        throw logic_error("Left limits of the censoring curves need the censoring curves and the times");
     }
-    size_t num_obs = data->getNumberOfObs();
-    vector<double> predictions(num_obs * num_unique_event_times);
-    vector<double> oob_predictions(num_obs * num_unique_event_times);
-    vector<double> censoring;
-    vector<double> censoring_before_event;
-    vector<size_t> censoring_before_ids;
-    if (compute_censoring) {
-        censoring.assign(num_obs * num_unique_event_times, 0);
-        censoring_before_event.assign(num_obs, 0);
-        censoring_before_ids.assign(num_obs, censoring_times.size());
-        const double* times = data->get_y_col_ptr(0);
-        for (size_t i = 0; i < num_obs; ++i) {
-            auto it = lower_bound(censoring_times.begin(), censoring_times.end(), times[i]);
-            if (it != censoring_times.begin()) {
-                censoring_before_ids[i] = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
-            }
-        }
-    }
-
     vector<SurvivalTree*> survival_trees(ntrees);
-    for (size_t i = 0; i < ntrees; ++i) {
-        survival_trees[i] = static_cast<SurvivalTree*>(trees[i].get());
+    for (size_t j = 0; j < ntrees; ++j) {
+        survival_trees[j] = static_cast<SurvivalTree*>(trees[j].get());
     }
     const bool left_truncated = data->isLeftTruncated();
 
@@ -307,23 +292,35 @@ vector<vector<double>> SurvivalForest::computePredictions(bool compute_censoring
         vector<size_t> cens_counts(compute_censoring && left_truncated ? num_unique_event_times : 0, 0);
 
         #pragma omp for schedule(static)
-        for (size_t i = 0; i < num_obs; ++i) {
+        for (size_t i = begin; i < end; ++i) {
             fill(pred.begin(), pred.end(), 0);
             fill(oob_pred.begin(), oob_pred.end(), 0);
             if (compute_censoring) {
                 fill(cens.begin(), cens.end(), 0);
                 fill(cens_counts.begin(), cens_counts.end(), 0);
             }
+            // the censoring-grid time just before the given time (the grid size if there is none)
+            size_t censoring_before_id = censoring_times.size();
+            if (compute_before) {
+                auto it = lower_bound(censoring_times.begin(), censoring_times.end(), before_times[i]);
+                if (it != censoring_times.begin()) {
+                    censoring_before_id = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
+                }
+            }
             double num_oob_trees = 0;   // for keeping track of the number of trees where observation i is OOB
             double cens_before = 0;
             size_t cens_before_count = 0;
 
-            // compute the sum of all predictions for observation i
             for (size_t j = 0; j < ntrees; ++j) {
                 SurvivalTree* tree = survival_trees[j];
+                const bool is_oob = training && oob_indices[j][i];
+                if (training && !is_oob && predictions == nullptr) {
+                    continue;
+                }
                 size_t leaf_id;
-                bool is_oob = oob_indices[j][i];
-                if (is_oob) {
+                if (!training) {
+                    leaf_id = tree->predictionLeafID(*new_data, i);
+                } else if (is_oob) {
                     ++num_oob_trees;
                     leaf_id = tree->predictionLeafID(i);
                 } else {
@@ -332,59 +329,104 @@ vector<vector<double>> SurvivalForest::computePredictions(bool compute_censoring
                 }
 
                 const vector<double>& tree_pred = tree->getCHF()[leaf_id];
-                for (size_t t = 0; t < num_unique_event_times; ++t) {
-                    pred[t] += tree_pred[t];
+                if (predictions != nullptr) {
+                    for (size_t t = 0; t < num_unique_event_times; ++t) {
+                        pred[t] += tree_pred[t];
+                    }
                 }
-                if (is_oob) {
+                if (is_oob && oob_predictions != nullptr) {
                     for (size_t t = 0; t < num_unique_event_times; ++t) {
                         oob_pred[t] += tree_pred[t];
                     }
-                    if (compute_censoring) {
-                        const vector<double>& tree_cens = tree->getKMCensoring()[leaf_id];
-                        size_t censoring_time_id = censoring_before_ids[i];
-                        double tree_cens_before = censoring_time_id == censoring_times.size() ? 1 :
-                          tree->getKMCensoringFull()[leaf_id][censoring_time_id];
+                }
+                // the censoring curves average the OOB trees of a training observation and all trees for new data
+                if (compute_censoring && (is_oob || !training)) {
+                    const vector<double>& tree_cens = tree->getKMCensoring()[leaf_id];
+                    if (!left_truncated) {
+                        for (size_t t = 0; t < num_unique_event_times; ++t) {
+                            cens[t] += tree_cens[t];
+                        }
+                    } else {
+                        addAvailableCurve(tree_cens, cens, cens_counts);
+                    }
+                    if (compute_before) {
+                        double tree_cens_before = censoring_before_id == censoring_times.size() ? 1 :
+                          tree->getKMCensoringFull()[leaf_id][censoring_before_id];
                         if (!left_truncated) {
-                            for (size_t t = 0; t < num_unique_event_times; ++t) {
-                                cens[t] += tree_cens[t];
-                            }
                             cens_before += tree_cens_before;
-                        } else {
-                            addAvailableCurve(tree_cens, cens, cens_counts);
-                            if (!std::isnan(tree_cens_before)) {
-                                cens_before += tree_cens_before;
-                                ++cens_before_count;
-                            }
+                        } else if (!std::isnan(tree_cens_before)) {
+                            cens_before += tree_cens_before;
+                            ++cens_before_count;
                         }
                     }
                 }
             }
 
-            // normalise and save predictions
-            for (size_t t = 0; t < num_unique_event_times; ++t) {
-                pred[t] /= ntrees;
-                oob_pred[t] = num_oob_trees > 0 ? oob_pred[t] / num_oob_trees : 0;
-                size_t index = i * num_unique_event_times + t;
-                predictions[index] = pred[t];
-                oob_predictions[index] = oob_pred[t];
-            }
-            if (compute_censoring) {
+            // normalise and save the estimates
+            const size_t row = (i - begin) * num_unique_event_times;
+            if (predictions != nullptr) {
                 for (size_t t = 0; t < num_unique_event_times; ++t) {
-                    size_t index = i * num_unique_event_times + t;
-                    if (!left_truncated) {
-                        censoring[index] = num_oob_trees > 0 ? cens[t] / num_oob_trees : 0;
-                    } else {
-                        censoring[index] = num_oob_trees > 0 ? availableAverage(cens[t], cens_counts[t]) : 0;
+                    predictions[row + t] = pred[t] / ntrees;
+                }
+            }
+            if (training) {
+                if (oob_predictions != nullptr) {
+                    for (size_t t = 0; t < num_unique_event_times; ++t) {
+                        oob_predictions[row + t] = num_oob_trees > 0 ? oob_pred[t] / num_oob_trees : 0;
                     }
                 }
-                if (!left_truncated) {
-                    censoring_before_event[i] = num_oob_trees > 0 ? cens_before / num_oob_trees : 0;
-                } else {
-                    censoring_before_event[i] = num_oob_trees > 0 ? availableAverage(cens_before, cens_before_count) : 0;
+                if (compute_censoring) {
+                    for (size_t t = 0; t < num_unique_event_times; ++t) {
+                        if (!left_truncated) {
+                            censoring[row + t] = num_oob_trees > 0 ? cens[t] / num_oob_trees : 0;
+                        } else {
+                            censoring[row + t] = num_oob_trees > 0 ? availableAverage(cens[t], cens_counts[t]) : 0;
+                        }
+                    }
+                }
+                if (compute_before) {
+                    if (!left_truncated) {
+                        censoring_before[i - begin] = num_oob_trees > 0 ? cens_before / num_oob_trees : 0;
+                    } else {
+                        censoring_before[i - begin] = num_oob_trees > 0 ? availableAverage(cens_before, cens_before_count) : 0;
+                    }
+                }
+            } else {
+                if (compute_censoring) {
+                    for (size_t t = 0; t < num_unique_event_times; ++t) {
+                        censoring[row + t] = !left_truncated ? cens[t] / ntrees : availableAverage(cens[t], cens_counts[t]);
+                    }
+                }
+                if (compute_before) {
+                    censoring_before[i - begin] = !left_truncated ? cens_before / ntrees :
+                        availableAverage(cens_before, cens_before_count);
                 }
             }
         }
     }
+}
+
+/*
+
+Computes all predictions, both in-bag and OOB. The first two flattened vectors are the in-bag and OOB
+Nelson-Aalen estimators. If compute_censoring = true, the third vector contains the OOB KM censoring
+estimators and the fourth contains the corresponding left limits at the observed event times (see averageRows)
+
+*/
+
+vector<vector<double>> SurvivalForest::computePredictions(bool compute_censoring) {
+    if (component_aggregation) {
+        return computeComponentPredictions(nullptr, compute_censoring, nullptr);
+    }
+    size_t num_obs = data->getNumberOfObs();
+    vector<double> predictions(num_obs * num_unique_event_times);
+    vector<double> oob_predictions(num_obs * num_unique_event_times);
+    vector<double> censoring(compute_censoring ? num_obs * num_unique_event_times : 0, 0);
+    vector<double> censoring_before_event(compute_censoring ? num_obs : 0, 0);
+    averageRows(nullptr, 0, num_obs, compute_censoring ? data->get_y_col_ptr(0) : nullptr, predictions.data(),
+                oob_predictions.data(), compute_censoring ? censoring.data() : nullptr,
+                compute_censoring ? censoring_before_event.data() : nullptr);
+
     vector<vector<double>> result;
     result.reserve(compute_censoring ? 4 : 2);
     result.push_back(std::move(predictions));
@@ -413,95 +455,16 @@ vector<vector<double>> SurvivalForest::computePredictions(const Data& new_data, 
     }
 
     size_t num_obs = new_data.getNumberOfObs();
+    if (evaluation_times != nullptr && evaluation_times->size() != num_obs) {
+        throw runtime_error("The number of evaluation times must match the number of observations");
+    }
     vector<double> predictions(num_obs * num_unique_event_times);
-    vector<double> censoring;
-    vector<double> censoring_before_event;
-    vector<size_t> censoring_before_ids;
-    if (compute_censoring) {
-        censoring.assign(num_obs * num_unique_event_times, 0);
-        if (evaluation_times != nullptr) {
-            if (evaluation_times->size() != num_obs) {
-                throw runtime_error("The number of evaluation times must match the number of observations");
-            }
-            censoring_before_event.assign(num_obs, 0);
-            censoring_before_ids.assign(num_obs, censoring_times.size());
-            for (size_t i = 0; i < num_obs; ++i) {
-                auto it = lower_bound(censoring_times.begin(), censoring_times.end(), (*evaluation_times)[i]);
-                if (it != censoring_times.begin()) {
-                    censoring_before_ids[i] = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
-                }
-            }
-        }
-    }
+    vector<double> censoring(compute_censoring ? num_obs * num_unique_event_times : 0, 0);
+    vector<double> censoring_before_event(evaluation_times != nullptr ? num_obs : 0, 0);
+    averageRows(&new_data, 0, num_obs, evaluation_times != nullptr ? evaluation_times->data() : nullptr,
+                predictions.data(), nullptr, compute_censoring ? censoring.data() : nullptr,
+                evaluation_times != nullptr ? censoring_before_event.data() : nullptr);
 
-    vector<SurvivalTree*> survival_trees(ntrees);
-    for (size_t i = 0; i < ntrees; ++i) {
-        survival_trees[i] = static_cast<SurvivalTree*>(trees[i].get());
-    }
-
-    const bool left_truncated = data->isLeftTruncated();
-
-    #pragma omp parallel num_threads(this->nworkers)
-    {
-        vector<double> pred(num_unique_event_times, 0);
-        vector<double> cens(compute_censoring ? num_unique_event_times : 0, 0);
-        vector<size_t> cens_counts(compute_censoring && left_truncated ? num_unique_event_times : 0, 0);
-
-        #pragma omp for schedule(static)
-        for (size_t i = 0; i < num_obs; ++i) {
-            fill(pred.begin(), pred.end(), 0);
-            if (compute_censoring) {
-                fill(cens.begin(), cens.end(), 0);
-                fill(cens_counts.begin(), cens_counts.end(), 0);
-            }
-            double cens_before = 0;
-            size_t cens_before_count = 0;
-            for (size_t j = 0; j < ntrees; ++j) {
-                SurvivalTree* tree = survival_trees[j];
-                size_t leaf_id = tree->predictionLeafID(new_data, i);
-                const vector<double>& tree_pred = tree->getCHF()[leaf_id];
-                for (size_t t = 0; t < num_unique_event_times; ++t) {
-                    pred[t] += tree_pred[t];
-                }
-                if (compute_censoring) {
-                    const vector<double>& tree_cens = tree->getKMCensoring()[leaf_id];
-                    if (!left_truncated) {
-                        for (size_t t = 0; t < num_unique_event_times; ++t) {
-                            cens[t] += tree_cens[t];
-                        }
-                    } else {
-                        addAvailableCurve(tree_cens, cens, cens_counts);
-                    }
-                    if (evaluation_times != nullptr) {
-                        size_t censoring_time_id = censoring_before_ids[i];
-                        double tree_cens_before = censoring_time_id == censoring_times.size() ? 1 :
-                          tree->getKMCensoringFull()[leaf_id][censoring_time_id];
-                        if (!left_truncated) {
-                            cens_before += tree_cens_before;
-                        } else if (!std::isnan(tree_cens_before)) {
-                            cens_before += tree_cens_before;
-                            ++cens_before_count;
-                        }
-                    }
-                }
-            }
-
-            // normalise and save predictions
-            for (size_t t = 0; t < num_unique_event_times; ++t) {
-                predictions[i * num_unique_event_times + t] = pred[t] / ntrees;
-            }
-            if (compute_censoring) {
-                for (size_t t = 0; t < num_unique_event_times; ++t) {
-                    censoring[i * num_unique_event_times + t] = !left_truncated ? cens[t] / ntrees :
-                        availableAverage(cens[t], cens_counts[t]);
-                }
-                if (evaluation_times != nullptr) {
-                    censoring_before_event[i] = !left_truncated ? cens_before / ntrees :
-                        availableAverage(cens_before, cens_before_count);
-                }
-            }
-        }
-    }
     vector<vector<double>> result;
     result.reserve(compute_censoring ? (evaluation_times == nullptr ? 2 : 3) : 1);
     result.push_back(std::move(predictions));
@@ -962,50 +925,40 @@ void SurvivalForest::componentCensoringCurve(ComponentWorkspace& workspace) cons
                                         workspace.curve_records);
 }
 
-/*
-  The component-aggregated predictions, with the layouts of computePredictions: for the training data (new_data is
-  nullptr) the cumulative hazards of all trees and of the OOB trees and, if compute_censoring, the OOB censoring curves at
-  the event times and just before the observed times (zero for an observation without OOB trees); for new data, those
-  of all trees, with the left limits at evaluation_times if given. An unavailable censoring curve (left truncation
-  without entries at time zero in the weighted sample or its ancestors) is NaN
-*/
-vector<vector<double>> SurvivalForest::computeComponentPredictions(const Data* new_data, bool compute_censoring,
-                                                                   const vector<double>* evaluation_times) {
-    const bool training = new_data == nullptr;
-    const size_t num_obs = training ? data->getNumberOfObs() : new_data->getNumberOfObs();
-    const size_t num_censoring_times = censoring_times.size();
-    if (evaluation_times != nullptr && evaluation_times->size() != num_obs) {
-        throw runtime_error("The number of evaluation times must match the number of observations");
-    }
-
-    vector<double> predictions(num_obs * num_unique_event_times, 0);
-    vector<double> oob_predictions(training ? num_obs * num_unique_event_times : 0, 0);
-    vector<double> censoring;
-    vector<double> censoring_before_event;
-    vector<size_t> censoring_before_ids;
-    const bool compute_before_event = compute_censoring && (training || evaluation_times != nullptr);
-    if (compute_censoring) {
-        censoring.assign(num_obs * num_unique_event_times, 0);
-    }
-    if (compute_before_event) {
-        // the left limit at a time: the last censoring-grid time before it
-        const double* before_times = training ? data->get_y_col_ptr(0) : evaluation_times->data();
-        censoring_before_event.assign(num_obs, 0);
-        censoring_before_ids.assign(num_obs, num_censoring_times);
-        for (size_t i = 0; i < num_obs; ++i) {
-            auto it = lower_bound(censoring_times.begin(), censoring_times.end(), before_times[i]);
-            if (it != censoring_times.begin()) {
-                censoring_before_ids[i] = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
-            }
-        }
-    }
-
+// the workspaces of componentRows, one per worker (at most one per observation)
+void SurvivalForest::prepareComponentWorkers(size_t num_obs, vector<ComponentWorkspace>& workspaces,
+                                             vector<vector<size_t>>& leaf_workspaces) const {
     const size_t num_workers = max(static_cast<size_t>(1), min(static_cast<size_t>(this->nworkers), num_obs));
-    vector<ComponentWorkspace> workspaces(num_workers);
+    workspaces.clear();
+    workspaces.resize(num_workers);
     for (ComponentWorkspace& workspace : workspaces) {
         prepareComponentWorkspace(workspace);
     }
-    vector<vector<size_t>> leaf_workspaces(num_workers, vector<size_t>(ntrees, 0));
+    leaf_workspaces.assign(num_workers, vector<size_t>(ntrees, 0));
+}
+
+/*
+  The component-aggregated estimates of observations begin, ..., end - 1, with the layouts of averageRows: for the
+  training data (new_data is null) the cumulative hazards of all trees (predictions) and of the OOB trees
+  (oob_predictions) and the OOB censoring curves at the event times and just before before_times[i]; for new data,
+  those of all trees. The rows of an observation without OOB trees are left unchanged. An unavailable censoring curve
+  (left truncation without entries at time zero in the weighted sample or its ancestors) is NaN
+*/
+void SurvivalForest::componentRows(const Data* new_data, size_t begin, size_t end, const double* before_times,
+                                   vector<ComponentWorkspace>& workspaces, vector<vector<size_t>>& leaf_workspaces,
+                                   double* predictions, double* oob_predictions, double* censoring,
+                                   double* censoring_before) const {
+    const bool training = new_data == nullptr;
+    const bool compute_censoring = censoring != nullptr;
+    const bool compute_before = censoring_before != nullptr;
+    const size_t num_censoring_times = censoring_times.size();
+    if (compute_before && (!compute_censoring || before_times == nullptr)) {
+        throw logic_error("Left limits of the censoring curves need the censoring curves and the times");
+    }
+    if (!training && predictions == nullptr) {
+        throw logic_error("The component estimates of new data average all trees");
+    }
+    const size_t num_workers = workspaces.size();
     vector<string> worker_errors(num_workers);
 
     #pragma omp parallel num_threads(num_workers)
@@ -1015,20 +968,23 @@ vector<vector<double>> SurvivalForest::computeComponentPredictions(const Data* n
         vector<size_t>& leaf_ids = leaf_workspaces[worker_id];
 
         #pragma omp for schedule(dynamic, 16)
-        for (size_t i = 0; i < num_obs; ++i) {
+        for (size_t i = begin; i < end; ++i) {
           if (!worker_errors[worker_id].empty()) {
               continue;
           }
           try {
+            const size_t row = (i - begin) * num_unique_event_times;
             for (size_t j = 0; j < ntrees; ++j) {
                 leaf_ids[j] = training ? trees[j]->predictionLeafID(i) : trees[j]->predictionLeafID(*new_data, i);
             }
-            workspace.nodes.clear();
-            for (size_t j = 0; j < ntrees; ++j) {
-                workspace.nodes.emplace_back(trees[j].get(), leaf_ids[j]);
+            if (predictions != nullptr) {
+                workspace.nodes.clear();
+                for (size_t j = 0; j < ntrees; ++j) {
+                    workspace.nodes.emplace_back(trees[j].get(), leaf_ids[j]);
+                }
+                collectComponentWeights(workspace.nodes, workspace.weights);
+                componentChf(workspace.weights, workspace, predictions + row);
             }
-            collectComponentWeights(workspace.nodes, workspace.weights);
-            componentChf(workspace.weights, workspace, predictions.data() + i * num_unique_event_times);
 
             if (training) {
                 workspace.nodes.clear();
@@ -1041,18 +997,25 @@ vector<vector<double>> SurvivalForest::computeComponentPredictions(const Data* n
                     continue;
                 }
                 collectComponentWeights(workspace.nodes, workspace.weights);
-                componentChf(workspace.weights, workspace, oob_predictions.data() + i * num_unique_event_times);
+                if (oob_predictions != nullptr) {
+                    componentChf(workspace.weights, workspace, oob_predictions + row);
+                }
             }
             if (compute_censoring) {
+                // the weights of the OOB trees for the training data and of all trees for new data
                 componentCensoringCurve(workspace);
-                double* row = censoring.data() + i * num_unique_event_times;
                 for (size_t t = 0; t < num_unique_event_times; ++t) {
                     const size_t source_id = event_censoring_ids[t];
-                    row[t] = source_id < num_censoring_times ? workspace.curve.at(source_id) : 1.0;
+                    censoring[row + t] = source_id < num_censoring_times ? workspace.curve.at(source_id) : 1.0;
                 }
-                if (compute_before_event) {
-                    const size_t source_id = censoring_before_ids[i];
-                    censoring_before_event[i] = source_id < num_censoring_times ? workspace.curve.at(source_id) : 1.0;
+                if (compute_before) {
+                    // the left limit at a time: the last censoring-grid time before it
+                    size_t source_id = num_censoring_times;
+                    auto it = lower_bound(censoring_times.begin(), censoring_times.end(), before_times[i]);
+                    if (it != censoring_times.begin()) {
+                        source_id = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
+                    }
+                    censoring_before[i - begin] = source_id < num_censoring_times ? workspace.curve.at(source_id) : 1.0;
                 }
             }
           } catch (const std::exception& error) {
@@ -1065,6 +1028,34 @@ vector<vector<double>> SurvivalForest::computeComponentPredictions(const Data* n
             throw runtime_error(error);
         }
     }
+}
+
+/*
+  The component-aggregated predictions, with the layouts of computePredictions (see componentRows); an observation
+  without OOB trees has zero OOB estimates
+*/
+vector<vector<double>> SurvivalForest::computeComponentPredictions(const Data* new_data, bool compute_censoring,
+                                                                   const vector<double>* evaluation_times) {
+    const bool training = new_data == nullptr;
+    const size_t num_obs = training ? data->getNumberOfObs() : new_data->getNumberOfObs();
+    if (evaluation_times != nullptr && evaluation_times->size() != num_obs) {
+        throw runtime_error("The number of evaluation times must match the number of observations");
+    }
+
+    vector<double> predictions(num_obs * num_unique_event_times, 0);
+    vector<double> oob_predictions(training ? num_obs * num_unique_event_times : 0, 0);
+    const bool compute_before_event = compute_censoring && (training || evaluation_times != nullptr);
+    vector<double> censoring(compute_censoring ? num_obs * num_unique_event_times : 0, 0);
+    vector<double> censoring_before_event(compute_before_event ? num_obs : 0, 0);
+    const double* before_times = !compute_before_event ? nullptr :
+        (training ? data->get_y_col_ptr(0) : evaluation_times->data());
+
+    vector<ComponentWorkspace> workspaces;
+    vector<vector<size_t>> leaf_workspaces;
+    prepareComponentWorkers(num_obs, workspaces, leaf_workspaces);
+    componentRows(new_data, 0, num_obs, before_times, workspaces, leaf_workspaces, predictions.data(),
+                  training ? oob_predictions.data() : nullptr, compute_censoring ? censoring.data() : nullptr,
+                  compute_before_event ? censoring_before_event.data() : nullptr);
 
     vector<vector<double>> result;
     result.reserve(4);
@@ -1079,6 +1070,68 @@ vector<vector<double>> SurvivalForest::computeComponentPredictions(const Data* n
         }
     }
     return result;
+}
+
+/*
+  The predictions needed by the errors of the training data (new_data is null: the OOB estimates) or of new_data (the
+  estimates of all trees), a block of observations at a time (see SurvivalErrorBlockConsumer), with the arithmetic of
+  computePredictions. The leaf censoring curves of an estimator-aggregated forest fitted with save_predictions = FALSE
+  are computed first if compute_censoring
+*/
+void SurvivalForest::computeErrorPredictions(const Data* new_data, bool compute_censoring,
+                                             const SurvivalErrorBlockConsumer& consume) {
+    const bool training = new_data == nullptr;
+    const Data& scored = training ? *data : *new_data;
+    const size_t num_obs = scored.getNumberOfObs();
+    if (compute_censoring && !save_predictions) {
+        computePredictionsCensoring();
+    }
+    const size_t num_event_times = true_event_time_ids.size();
+    const double* before_times = compute_censoring ? scored.get_y_col_ptr(0) : nullptr;
+
+    vector<ComponentWorkspace> workspaces;
+    vector<vector<size_t>> leaf_workspaces;
+    if (component_aggregation) {
+        prepareComponentWorkers(num_obs, workspaces, leaf_workspaces);
+    }
+    const size_t num_workers = max(static_cast<size_t>(1), min(static_cast<size_t>(this->nworkers), num_obs));
+    const size_t block_rows = errorBlockRows(num_obs, 2 * (num_unique_event_times + num_event_times) + 1, num_workers);
+    // the estimates on the full event-time grid, and the columns of the uncensored times passed to consume
+    vector<double> chf(block_rows * num_unique_event_times);
+    vector<double> censoring(compute_censoring ? block_rows * num_unique_event_times : 0);
+    vector<double> censoring_before(compute_censoring ? block_rows : 0);
+    vector<double> event_chf(block_rows * num_event_times);
+    vector<double> event_censoring(compute_censoring ? block_rows * num_event_times : 0);
+
+    for (size_t begin = 0; begin < num_obs; begin += block_rows) {
+        const size_t end = min(num_obs, begin + block_rows);
+        // an observation without OOB trees keeps all-zero rows
+        fill(chf.begin(), chf.end(), 0);
+        fill(censoring.begin(), censoring.end(), 0);
+        fill(censoring_before.begin(), censoring_before.end(), 0);
+        double* all_trees = training ? nullptr : chf.data();
+        double* oob_trees = training ? chf.data() : nullptr;
+        double* censoring_rows = compute_censoring ? censoring.data() : nullptr;
+        double* before_rows = compute_censoring ? censoring_before.data() : nullptr;
+        if (component_aggregation) {
+            componentRows(new_data, begin, end, before_times, workspaces, leaf_workspaces, all_trees, oob_trees,
+                          censoring_rows, before_rows);
+        } else {
+            averageRows(new_data, begin, end, before_times, all_trees, oob_trees, censoring_rows, before_rows);
+        }
+
+        for (size_t row = 0; row < end - begin; ++row) {
+            for (size_t j = 0; j < num_event_times; ++j) {
+                const size_t index = row * num_unique_event_times + true_event_time_ids[j];
+                event_chf[row * num_event_times + j] = chf[index];
+                if (compute_censoring) {
+                    event_censoring[row * num_event_times + j] = censoring[index];
+                }
+            }
+        }
+        consume(begin, end, event_chf.data(), compute_censoring ? event_censoring.data() : nullptr,
+                compute_censoring ? censoring_before.data() : nullptr);
+    }
 }
 
 void SurvivalForest::prepareLeafEstimators() {

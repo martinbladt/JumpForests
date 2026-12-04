@@ -40,12 +40,13 @@ public:
   vector<vector<double>> computePredictions(bool compute_initial, bool compute_censoring);
   vector<vector<double>> computePredictions(const Data& new_data, bool compute_initial, bool compute_censoring);
   /*
-    the occupation probabilities and observation-probability curves used by the errors (OOB for the training data). The
-    curves are on the full censoring grid (one row of num_censoring_times values per observation), except for component
-    aggregation, which gives the compressed curves of computeIPCWMultistateCompressed (one row of num_event_times + 1
-    values per observation)
+    the occupation probabilities and observation-probability curves used by the errors (OOB for the training data, which
+    new_data without observations stands for), passed to consume a block of observations at a time (see
+    ErrorBlockConsumer). The curves are on the full censoring grid (one row of num_censoring_times values per
+    observation), except for component aggregation, which gives compressed curves (one row of num_event_times + 1 values
+    per observation, see MultistateScoreAccumulator)
   */
-  vector<vector<double>> computeErrorPredictions(const Data& new_data = Data());
+  void computeErrorPredictions(const Data& new_data, const ErrorBlockConsumer& consume);
   /*
     component aggregation: the leaf curves needed by the tree-by-tree variable importance (and diagnostics) are computed
     from the leaf memberships on request and released afterwards, which returns the forest to its compact form (both do
@@ -96,7 +97,7 @@ private:
   // collects the weights of the ancestors of workspace.nodes with entries at time zero; false if there are none
   bool collectAncestorWeights(ComponentWorkspace& workspace) const;
   vector<vector<double>> computeComponentPredictions(const Data* new_data, bool compute_initial, bool compute_censoring);
-  vector<vector<double>> computeComponentErrorPredictions(const Data& new_data);
+  void computeComponentErrorPredictions(const Data& new_data, const ErrorBlockConsumer& consume);
 
   void clearVIMPCache();
   double aggregateTreeVIMP(const vector<double>& tree_vimp, const vector<unsigned char>& tree_valid) const;

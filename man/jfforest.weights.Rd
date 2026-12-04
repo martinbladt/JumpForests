@@ -38,8 +38,6 @@ estimation sample of that leaf (its holdout sample for honest trees, with
 bootstrap multiplicities) and \eqn{|L_b(x)|}{|L_b(x)|} the size of that
 sample. The weights of an observation sum to one, and the predictions of
 the forest are the leaf estimators of the weighted sample (see the section
-on aggregation in \code{\link[=jfforest]{jfforest()}}). A leaf of an honest survival tree may have
-an empty estimation sample; such trees are left out of \code{B}. A training
-observation without out-of-bag trees has no out-of-bag weights, and an
-observation whose leaves all have empty estimation samples has no weights.
+on aggregation in \code{\link[=jfforest]{jfforest()}}). A training observation without out-of-bag
+trees has no out-of-bag weights.
 }

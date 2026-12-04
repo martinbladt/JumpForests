@@ -397,3 +397,26 @@ void weightedObservationProbabilityCurve(size_t num_censoring_times, const vecto
         current_num_at_risk -= num_events + num_censored_endpoints;
     }
 }
+
+namespace {
+size_t error_block_rows_setting = 0;
+}
+
+size_t errorBlockRows(size_t num_obs, size_t row_size, size_t num_workers) {
+    if (num_obs == 0) {
+        return 1;
+    }
+    if (error_block_rows_setting > 0) {
+        return min(num_obs, error_block_rows_setting);
+    }
+    constexpr size_t block_values = static_cast<size_t>(1) << 22;
+    const size_t rows = max(block_values / max(row_size, static_cast<size_t>(1)),
+                            4 * max(num_workers, static_cast<size_t>(1)));
+    return max(static_cast<size_t>(1), min(num_obs, rows));
+}
+
+size_t setErrorBlockRows(size_t rows) {
+    const size_t previous = error_block_rows_setting;
+    error_block_rows_setting = rows;
+    return previous;
+}

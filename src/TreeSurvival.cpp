@@ -591,7 +591,19 @@ bool SurvivalTree::createSplit(size_t node_index) {
             }
         }
     }
-    
+
+    /*
+      an honest leaf must contain estimation observations (a leaf without them would estimate a zero cumulative hazard).
+      If the selected split empties one holdout daughter, keep the current node as a leaf, as multi-state trees do
+    */
+    if (honest && (holdout_left_indices.empty() || holdout_right_indices.empty())) {
+        if (!store_members) {
+            computeSurvivalQuantities(holdout_node_obs[node_index], num_deaths, num_at_risk);
+        }
+        makeLeaf(node_index);
+        return true;
+    }
+
     /*
       with left truncation, the observation-probability curve of a leaf needs entries at time zero in its estimation
       sample. A daughter without them (and therefore every node below it) uses the curve of the nearest ancestor with
@@ -889,12 +901,9 @@ double SurvivalTree::logRank(const vector<size_t>& num_deaths, const vector<size
         }
     }
 
-    if (sum_den != 0) {
-        // return the squared log-rank test
-        return(sum_num * sum_num / sum_den);
-    } else {
-        return -1;
-    }
+    // the squared log-rank statistic; a split without evidence of a difference (zero) is not made, as for multi-state trees
+    const double statistic = sum_den != 0 ? sum_num * sum_num / sum_den : 0;
+    return statistic > 0 ? statistic : -1;
 }
 
 /*
@@ -963,11 +972,9 @@ double SurvivalTree::approxLogRank(const vector<size_t>& num_deaths, const vecto
         }
     }
     double den = sqrt((D1 - sum_num) * (D - D1 + sum_num));
-    if (den != 0) {
-        return abs((sqrt(D) * sum_num) / den);
-    } else {
-        return -1;
-    }
+    // as for the log-rank statistic, a statistic which is zero (or undefined) does not give a split
+    const double statistic = den != 0 ? abs((sqrt(D) * sum_num) / den) : 0;
+    return statistic > 0 ? statistic : -1;
 }
 
 // prediction for survival trees
@@ -1001,6 +1008,65 @@ pair<vector<double>, vector<double>> SurvivalTree::computePredictionsCensoring(c
     return {predictions, censoring};
 }
 
+/*
+  The censoring curve of an observation at the event times is the leaf curve at the last censoring-grid time at or before
+  each event time (one before the first grid time), and its left limit at the observation's time X is the curve at the
+  last grid time before X (one if there is none)
+*/
+void SurvivalTree::computeErrorPredictions(const Data* new_data, bool compute_censoring,
+                                           const SurvivalErrorBlockConsumer& consume) {
+    const bool training = new_data == nullptr;
+    const Data& scored = training ? *data : *new_data;
+    const size_t num_obs = scored.getNumberOfObs();
+    const vector<size_t>& event_time_ids = *true_event_time_ids;
+    const size_t num_event_times = event_time_ids.size();
+    const vector<double>& grid = *censoring_times;
+    const size_t grid_size = grid.size();
+    if (compute_censoring && !censoring_km_ready) {
+        throw logic_error("The censoring curves of the leaves have not been computed");
+    }
+
+    vector<size_t> event_censoring_ids(num_event_times, grid_size);
+    for (size_t j = 0; j < num_event_times; ++j) {
+        auto it = upper_bound(grid.begin(), grid.end(), (*unique_event_times)[event_time_ids[j]]);
+        if (it != grid.begin()) {
+            event_censoring_ids[j] = static_cast<size_t>(distance(grid.begin(), it) - 1);
+        }
+    }
+    const double* times = scored.get_y_col_ptr(0);
+
+    const size_t block_rows = errorBlockRows(num_obs, 2 * num_event_times + 1, 1);
+    vector<double> chf_block(block_rows * num_event_times);
+    vector<double> censoring_block(compute_censoring ? block_rows * num_event_times : 0);
+    vector<double> before_block(compute_censoring ? block_rows : 0);
+    for (size_t begin = 0; begin < num_obs; begin += block_rows) {
+        const size_t end = min(num_obs, begin + block_rows);
+        for (size_t i = begin; i < end; ++i) {
+            const size_t row = i - begin;
+            const size_t leaf_id = training ? prediction_node_IDs[i] : predictionLeafID(*new_data, i);
+            const vector<double>& leaf_chf = chf[leaf_id];
+            for (size_t j = 0; j < num_event_times; ++j) {
+                chf_block[row * num_event_times + j] = leaf_chf[event_time_ids[j]];
+            }
+            if (compute_censoring) {
+                const vector<double>& curve = KM_censoring_full[leaf_id];
+                for (size_t j = 0; j < num_event_times; ++j) {
+                    const size_t id = event_censoring_ids[j];
+                    censoring_block[row * num_event_times + j] = id == grid_size ? 1 : curve[id];
+                }
+                double before = 1;
+                auto it = lower_bound(grid.begin(), grid.end(), times[i]);
+                if (it != grid.begin()) {
+                    before = curve[static_cast<size_t>(distance(grid.begin(), it) - 1)];
+                }
+                before_block[row] = before;
+            }
+        }
+        consume(begin, end, chf_block.data(), compute_censoring ? censoring_block.data() : nullptr,
+                compute_censoring ? before_block.data() : nullptr);
+    }
+}
+
 // computes the Kaplan-Meier estimator given a NumericMatrix of Nelson-Aalen estimators
 NumericMatrix KaplanMeier(const NumericMatrix& na) {
   size_t num_obs = na.nrow();
@@ -1030,33 +1096,6 @@ NumericMatrix KaplanMeier(const NumericMatrix& na) {
 
 // error estimation for survival trees
 //--------------------------------------------------------------------------------------
-
-// computes the outcomes used in the concordance index calculations using a NumericMatrix as input
-vector<double> computeOutcomes(const NumericMatrix& predictions) {
-    size_t n = predictions.nrow();
-    size_t N = predictions.ncol();
-    vector<double> outcomes(n);
-    for (size_t j = 0; j < N; ++j) {
-        for (size_t i = 0; i < n; ++i) {
-            outcomes[i] += predictions(i, j);
-        }
-    }
-    return outcomes;
-}
-
-// computes the outcomes used in the concordance index calculations using a (flattened) vector as input
-vector<double> computeOutcomes(const vector<double>& predictions, size_t num_unique_event_times) {
-    size_t n = predictions.size() / num_unique_event_times;
-    vector<double> outcomes(n);
-    for (size_t i = 0; i < n; ++i) {
-        double sum = 0;
-        for (size_t j = 0; j < num_unique_event_times; ++j) {
-            sum += predictions[i * num_unique_event_times + j];
-        }
-        outcomes[i] = sum;
-    }
-    return outcomes;
-}
 
 vector<double> computeCensoringKMFromEndpoints(const double* times, const double* ind, const vector<double>& censoring_times, const vector<size_t>& indices) {
     vector<double> KM(censoring_times.size(), 1);
@@ -1118,112 +1157,7 @@ vector<double> selectCensoringAtTimes(const vector<double>& KM_cens, const vecto
     return result;
 }
 
-/*
-  computes the IPCW weights for each observation and event time (useful if one wants to extend to other error metrics).
-  For left-truncated survival data, KM_cens holds the estimated probabilities of being under observation H instead of
-  the censoring survival function, and an observation gets weight zero before its entry time (entry_times)
-*/
-vector<double> computeIPCW(const vector<double>& ind, const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
-                           const NumericMatrix& KM_cens, const vector<double>& times, const vector<size_t>& last_observed_time_ids,
-                           const vector<double>& censoring_times, const vector<double>& censoring_before_event,
-                           const vector<double>& entry_times) {
-    // censoring_before_event supplies exact left limits when the event-time grid has been thinned
-    size_t num_obs;
-    bool multi_state;
-    if (last_observed_time_ids.empty()) {
-        multi_state = false;                        // survival model (times are supplied)
-        num_obs = times.size();
-
-    } else {
-        multi_state = true;                         // multi-state model (last_observed_time_ids are supplied)
-        num_obs = last_observed_time_ids.size();
-    }
-    size_t num_unique_event_times = unique_event_times.size();
-    vector<double> weights(num_obs * num_unique_event_times, 0);    // result is a flattened vector
-
-    // when a separate censoring grid is used, its source positions are shared by all rows
-    vector<size_t> censoring_time_ids;
-    if (!censoring_times.empty()) {
-        censoring_time_ids.assign(num_unique_event_times, censoring_times.size());
-        for (size_t j = 0; j < num_unique_event_times; ++j) {
-            auto it = upper_bound(censoring_times.begin(), censoring_times.end(), unique_event_times[j]);
-            if (it != censoring_times.begin()) {
-                censoring_time_ids[j] = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
-            }
-        }
-    }
-
-    for (size_t i = 0; i < num_obs; ++i) {
-        // when determining the index for the corresponding unique event time for the given observation,
-        // we need to take the id for the last observed time for a multi-state tree/forest
-        size_t event_time_index;
-        size_t obs_index;
-        if (multi_state) {
-            obs_index = last_observed_time_ids[i];
-            event_time_index = response_event_time_ids[obs_index];
-        } else {
-            obs_index = i;
-            event_time_index = response_event_time_ids[i];
-        }
-        size_t event_censoring_index = event_time_index == 0 ? 0 : event_time_index - 1;
-        double censoring_before = 1;
-        if (!censoring_before_event.empty()) {
-            censoring_before = censoring_before_event[i];
-        } else if (!censoring_times.empty()) {
-            auto it = lower_bound(censoring_times.begin(), censoring_times.end(), times[obs_index]);
-            if (it != censoring_times.begin()) {
-                censoring_before = KM_cens(i, distance(censoring_times.begin(), it) - 1);
-            }
-        } else {
-            censoring_before = KM_cens(i, event_censoring_index);
-        }
-
-        for (size_t j = 0; j < num_unique_event_times; ++j) {
-            // the survival status is unobserved before the entry time
-            if (!entry_times.empty() && unique_event_times[j] < entry_times[i]) {
-                continue;
-            }
-            if (times[obs_index] <= unique_event_times[j] && ind[i] == 1) {
-                if (censoring_before > 0) {
-                    weights[i * num_unique_event_times + j] = 1 / (num_obs * censoring_before);
-                }
-            }
-            else if (times[obs_index] > unique_event_times[j]) {
-                double cens = KM_cens(i, j);
-                if (!censoring_times.empty()) {
-                    size_t censoring_time_id = censoring_time_ids[j];
-                    cens = censoring_time_id == censoring_times.size() ? 1 : KM_cens(i, censoring_time_id);
-                }
-                if (cens > 0) {
-                    weights[i * num_unique_event_times + j] = 1 / (num_obs * cens);
-                }
-            }
-            // the third case (censored before the event time) has weight zero
-        }
-    }
-    return weights;
-}
-
-// computes a vector of the Brier score using given IPCW weights
-vector<double> computeBrierScore(const vector<double>& times, const vector<double>& weights, const vector<double>& unique_event_times, const NumericMatrix& KM_pred) {
-    size_t num_obs = times.size();
-    size_t num_unique_event_times = unique_event_times.size();
-    vector<double> brier(num_unique_event_times, 0);
-
-    for (size_t j = 0; j < num_unique_event_times; ++j) {
-        for (size_t i = 0; i < num_obs; ++i) {
-            if (times[i] <= unique_event_times[j]) {
-                brier[j] += KM_pred(i, j) * KM_pred(i, j) * weights[i * num_unique_event_times + j];
-            } else if (times[i] > unique_event_times[j]) {
-                brier[j] += (1 - KM_pred(i, j)) * (1 - KM_pred(i, j)) * weights[i * num_unique_event_times + j];
-            }
-        }
-    }
-    // for debugging
-    return brier;
-}
-
-// computes a vector of the Kullback-Leibler score using given IPCW weights
+// a predicted probability for a logarithmic score, bounded away from zero and one
 double probabilityForLogScore(double probability) {
     constexpr double probability_tolerance = 1e-12;
     constexpr double probability_epsilon = 1e-15;
@@ -1237,166 +1171,101 @@ double probabilityForLogScore(double probability) {
     return min(max(probability, probability_epsilon), 1 - probability_epsilon);
 }
 
-vector<double> computeKLScore(const vector<double>& times, const vector<double>& weights, const vector<double>& unique_event_times, const NumericMatrix& KM_pred) {
-    size_t num_obs = times.size();
-    size_t num_unique_event_times = unique_event_times.size();
-    vector<double> kl_score(num_unique_event_times, 0);
+// scoring survival predictions a block of observations at a time (see SurvivalScoreAccumulator)
+//--------------------------------------------------------------------------------------
 
-    for (size_t j = 0; j < num_unique_event_times; ++j) {
-        for (size_t i = 0; i < num_obs; ++i) {
-            double weight = weights[i * num_unique_event_times + j];
-            if (weight == 0) {
-                continue;
-            }
-            double survival_probability = probabilityForLogScore(KM_pred(i, j));
-            if (times[i] <= unique_event_times[j]) {
-                kl_score[j] -= log1p(-survival_probability) * weight;
-            } else if (times[i] > unique_event_times[j]) {
-                kl_score[j] -= log(survival_probability) * weight;
-            }
-        }
+SurvivalScoreAccumulator::SurvivalScoreAccumulator(const vector<double>& event_times, const vector<double>& times,
+                                                   const vector<double>& ind, const vector<double>& entry_times,
+                                                   bool compute_scores)
+    : event_times(event_times), times(times), ind(ind), entry_times(entry_times), compute_scores(compute_scores),
+      num_obs(times.size()), outcome_values(times.size(), 0) {
+    if (ind.size() != num_obs || (!entry_times.empty() && entry_times.size() != num_obs)) {
+        throw invalid_argument("The survival responses of the scored observations must have the same length");
     }
-    return kl_score;
+    if (compute_scores) {
+        brier_scores.assign(event_times.size(), 0);
+        kl_scores.assign(event_times.size(), 0);
+        weights.assign(event_times.size(), 0);
+        survival.assign(event_times.size(), 0);
+    }
 }
 
-// the following functions are identical except that they accept KM_cens and KM_pred as flattened arrays instead of NumericMatrices
+void SurvivalScoreAccumulator::add(size_t i, const double* chf, const double* censoring, double censoring_before) {
+    if (i != next_observation || i >= num_obs) {
+        throw logic_error("The survival errors must add the observations in order");
+    }
+    ++next_observation;
+    const size_t num_event_times = event_times.size();
 
-// computes the IPCW weights for each observation and event time (useful if one wants to extend to other error metrics)
-vector<double> computeIPCWCpp(const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids, 
-                              const vector<double>& KM_cens, vector<size_t> obs_indices, const vector<size_t>& last_observed_time_ids,
-                              const vector<double>& censoring_times, const vector<double>& censoring_before_events,
-                              const vector<double>& entry_times) {
-    // if obs_indices is not provided, it means that all observations should be used
-    bool multi_state = !last_observed_time_ids.empty();
-    size_t num_obs;
-    if (obs_indices.empty()) {
-        num_obs = multi_state ? last_observed_time_ids.size() : times.size();
-        obs_indices.resize(num_obs);
-        for (size_t i = 0; i < num_obs; ++i) {
-            obs_indices[i] = i;
-        }
-    } else {
-        num_obs = obs_indices.size();
+    double outcome = 0;
+    for (size_t j = 0; j < num_event_times; ++j) {
+        outcome += chf[j];
+    }
+    outcome_values[i] = outcome;
+    if (!compute_scores) {
+        return;
+    }
+    if (censoring == nullptr) {
+        throw logic_error("The survival scores need censoring curves");
     }
 
-    size_t num_unique_event_times = unique_event_times.size();
-    vector<double> weights(num_obs * num_unique_event_times, 0);    // result is a flattened vector
-
-    // when a separate censoring grid is used, its source positions are shared by all rows
-    vector<size_t> censoring_time_ids;
-    if (!censoring_times.empty()) {
-        censoring_time_ids.assign(num_unique_event_times, censoring_times.size());
-        for (size_t j = 0; j < num_unique_event_times; ++j) {
-            auto it = upper_bound(censoring_times.begin(), censoring_times.end(), unique_event_times[j]);
-            if (it != censoring_times.begin()) {
-                censoring_time_ids[j] = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
-            }
-        }
-    }
-
-    for (size_t row = 0; row < num_obs; ++row) {
-        size_t obs_id = obs_indices[row];
-        // when determining the index for the corresponding unique event time for the given observation,
-        // we need to take the id for the last observed time for a multi-state tree/forest
-        size_t event_time_index;
-        double time;
-        double indicator;
-        if (multi_state) {
-            size_t last_observed_time_id = last_observed_time_ids[obs_id];
-            event_time_index = response_event_time_ids[last_observed_time_id];
-            time = times[last_observed_time_id];
-            indicator = ind[obs_id];
-        } else {
-            event_time_index = response_event_time_ids[obs_id];
-            time = times.size() == num_obs ? times[row] : times[obs_id];
-            indicator = ind.size() == num_obs ? ind[row] : ind[obs_id];
-        }
-
-        size_t event_censoring_index = event_time_index == 0 ? 0 : event_time_index - 1;
-        size_t censoring_row_length = censoring_times.empty() ? num_unique_event_times : censoring_times.size();
-        double censoring_before_event;
-        if (!censoring_before_events.empty()) {
-            censoring_before_event = censoring_before_events[row];
-        } else if (!censoring_times.empty()) {
-            censoring_before_event = 1;
-            auto it = lower_bound(censoring_times.begin(), censoring_times.end(), time);
-            if (it != censoring_times.begin()) {
-                size_t source_id = static_cast<size_t>(distance(censoring_times.begin(), it) - 1);
-                censoring_before_event = KM_cens[row * censoring_row_length + source_id];
-            }
-        } else {
-            censoring_before_event = KM_cens[row * num_unique_event_times + event_censoring_index];
-        }
-
+    // the inverse probability of censoring weights, each divided by the number of scored observations
+    const double time = times[i];
+    const bool truncated = !entry_times.empty();
+    const double entry_time = truncated ? entry_times[i] : 0;
+    for (size_t j = 0; j < num_event_times; ++j) {
+        double weight = 0;
         // the survival status is unobserved before the entry time
-        const double entry_time = entry_times.empty() ? 0 :
-            (entry_times.size() == num_obs ? entry_times[row] : entry_times[obs_id]);
+        if (truncated && event_times[j] < entry_time) {
+            weight = 0;
+        } else if (time <= event_times[j] && ind[i] == 1) {
+            if (censoring_before > 0) {
+                weight = 1 / (num_obs * censoring_before);
+            }
+        } else if (time > event_times[j]) {
+            const double cens = censoring[j];
+            if (cens > 0) {
+                weight = 1 / (num_obs * cens);
+            }
+        }
+        // the third case (censored before the event time) has weight zero
+        weights[j] = weight;
+    }
 
-        for (size_t j = 0; j < num_unique_event_times; ++j) {
-            if (!entry_times.empty() && unique_event_times[j] < entry_time) {
-                continue;
-            }
-            size_t index = row * num_unique_event_times + j;
-            if (time <= unique_event_times[j] && indicator == 1) {
-                if (censoring_before_event > 0) {
-                    weights[index] = 1 / (num_obs * censoring_before_event);
-                }
-            }
-            else if (time > unique_event_times[j]) {
-                double cens = censoring_times.empty() ? KM_cens[index] :
-                  (censoring_time_ids[j] == censoring_row_length ? 1 : KM_cens[row * censoring_row_length + censoring_time_ids[j]]);
-                if (cens > 0) {
-                    weights[index] = 1 / (num_obs * cens);
-                }
-            }
-            // the third case (censored before the event time) has weight zero
+    // the predicted survival curve, the product-integral of the cumulative hazard
+    if (num_event_times > 0) {
+        survival[0] = 1.0 - chf[0];
+        for (size_t j = 1; j < num_event_times; ++j) {
+            survival[j] = survival[j - 1] * (1 - (chf[j] - chf[j - 1]));
         }
     }
-    return weights;
+
+    for (size_t j = 0; j < num_event_times; ++j) {
+        if (time <= event_times[j]) {
+            brier_scores[j] += survival[j] * survival[j] * weights[j];
+        } else if (time > event_times[j]) {
+            brier_scores[j] += (1 - survival[j]) * (1 - survival[j]) * weights[j];
+        }
+    }
+    for (size_t j = 0; j < num_event_times; ++j) {
+        const double weight = weights[j];
+        if (weight == 0) {
+            continue;
+        }
+        const double survival_probability = probabilityForLogScore(survival[j]);
+        if (time <= event_times[j]) {
+            kl_scores[j] -= log1p(-survival_probability) * weight;
+        } else if (time > event_times[j]) {
+            kl_scores[j] -= log(survival_probability) * weight;
+        }
+    }
 }
 
-// computes a vector of the Brier score using given IPCW weights
-vector<double> computeBrierScoreCpp(const vector<double>& times, const vector<double>& weights, const vector<double>& unique_event_times, const vector<double>& KM_pred) {
-    size_t num_obs = times.size();
-    size_t num_unique_event_times = unique_event_times.size();
-    vector<double> brier(num_unique_event_times, 0);
-
-    for (size_t i = 0; i < num_obs; ++i) {
-        for (size_t j = 0; j < num_unique_event_times; ++j) {
-            size_t index = i * num_unique_event_times + j;
-            if (times[i] <= unique_event_times[j]) {
-                brier[j] += KM_pred[index] * KM_pred[index] * weights[index];
-            } else if (times[i] > unique_event_times[j]) {
-                brier[j] += (1 - KM_pred[index]) * (1 - KM_pred[index]) * weights[index];
-            }
-        }
+double SurvivalScoreAccumulator::concordanceError() const {
+    if (next_observation != num_obs) {
+        throw logic_error("The C-index needs every observation");
     }
-    // for debugging
-    return brier;
-}
-
-// computes a vector of the Kullback-Leibler score using given IPCW weights
-vector<double> computeKLScoreCpp(const vector<double>& times, const vector<double>& weights, const vector<double>& unique_event_times, const vector<double>& KM_pred) {
-    size_t num_obs = times.size();
-    size_t num_unique_event_times = unique_event_times.size();
-    vector<double> kl_score(num_unique_event_times, 0);
-
-    for (size_t i = 0; i < num_obs; ++i) {
-        for (size_t j = 0; j < num_unique_event_times; ++j) {
-            size_t index = i * num_unique_event_times + j;
-            double weight = weights[index];
-            if (weight == 0) {
-                continue;
-            }
-            double survival_probability = probabilityForLogScore(KM_pred[index]);
-            if (times[i] <= unique_event_times[j]) {
-                kl_score[j] -= log1p(-survival_probability) * weight;
-            } else if (times[i] > unique_event_times[j]) {
-                kl_score[j] -= log(survival_probability) * weight;
-            }
-        }
-    }
-    return kl_score;
+    return 1 - computeConcordanceIndex(outcome_values, times, ind, entry_times);
 }
 
 // computes the integrated Brier Score (IBS) and the normalised IBS (using the trapezoidal rule)

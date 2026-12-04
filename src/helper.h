@@ -105,4 +105,14 @@ void weightedObservationProbabilityCurve(size_t num_censoring_times, const vecto
                                          const vector<size_t>& endpoint_ids, const vector<uint8_t>& censoring_states,
                                          bool& has_zero_entries, StepCurve& curve, vector<WeightedCurveRecord>& records);
 
+/*
+  The errors of survival and multi-state predictions are computed a block of observations at a time (see
+  SurvivalScoreAccumulator and MultistateScoreAccumulator). errorBlockRows is the number of observations in a block, for
+  rows of row_size values: about 2^22 values (32 MB) per block, but at least 4 observations per worker and at most
+  num_obs. setErrorBlockRows fixes the number (zero restores the default) and returns the previous setting; it serves the
+  tests of the blockwise errors
+*/
+size_t errorBlockRows(size_t num_obs, size_t row_size, size_t num_workers);
+size_t setErrorBlockRows(size_t rows);
+
 #endif // HELPER_H

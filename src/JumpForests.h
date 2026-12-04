@@ -31,9 +31,6 @@ List JFCppTreePredictMultistate(const List& JFTree, DataFrame df, NumericVector 
 // error computation with trees
 void JFCppTreeErrorRegression(List& JFTree, const vector<double>& response);
 void JFCppTreeErrorClassification(List& JFTree, const vector<double>& response);
-void JFCppTreeErrorSurvival(List& JFTree, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times,
-                            const vector<size_t>& unique_event_time_ids, const vector<double>& entry_times = {},
-                            bool scores_available = true);
 void JFCppTreeErrorMultistate(List& JFTree, const vector<double>& times, const vector<size_t>& last_observed_time_ids, const vector<double>& ind, 
                               const vector<double>& unique_event_times, const vector<size_t>& response_event_time_ids,
                               const vector<double>& brier_state_weights, const vector<double>& kl_state_weights, const vector<double>& spherical_state_weights);
@@ -55,7 +52,7 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
 
 // predicting with forests
 void JFCppForestPredict(List& JFForest, bool compute_censoring = true, bool compute_initial = true);
-List JFCppForestPredictTraining(List& JFForest, bool compute_initial, bool compute_censoring);
+List JFCppForestPredictTraining(const List& JFForest, bool compute_initial, bool compute_censoring);
 //NumericVector JFCppForestPredictSingle(const List& JFForest, const NumericVector& x);
 NumericMatrix JFCppForestPredict(const List& JFForest, DataFrame df, NumericVector feature_indices,
                                  LogicalVector categorical, NumericVector unique);
@@ -68,15 +65,15 @@ List JFCppForestPredictMultistate(const List& JFForest, DataFrame df, NumericVec
 void JFCppForestErrorRegression(List& JFForest, const vector<double>& response);
 List JFCppForestErrorRegression(const vector<double>& predictions, const vector<double>& response);
 void JFCppForestErrorClassification(List& JFForest, const vector<double>& response);
-void JFCppForestErrorSurvival(List& JFForest, const vector<double>& times, const vector<double>& ind, const vector<double>& unique_event_times,
-                              const vector<size_t>& response_event_time_ids, const vector<double>& entry_times = {},
+void JFCppForestErrorSurvival(List& JFForest, const vector<double>& times, const vector<double>& ind,
+                              const vector<double>& event_times, const vector<double>& entry_times = {},
                               bool scores_available = true);
-List JFCppForestErrorSurvivalExternal(List& JFForest);
+List JFCppForestErrorSurvivalExternal(const List& JFForest);
 void JFCppForestErrorMultistate(List& JFForest, const vector<double>& times, const vector<size_t>& last_observed_time_ids,
                                const vector<double>& ind, const vector<double>& unique_event_times,
                                const vector<size_t>& response_event_time_ids, const vector<double>& brier_state_weights,
                                const vector<double>& kl_state_weights, const vector<double>& spherical_state_weights);
-List JFCppForestErrorMultistateExternal(List& JFForest, NumericVector state_weights = {});
+List JFCppForestErrorMultistateExternal(const List& JFForest, NumericVector state_weights = {});
 List JFCppForestErrorMultistate(const List& JFForest, uint8_t max_response_length, uint8_t num_states,
                                 List jump_data, DataFrame df_features, NumericVector feature_indices,
                                 LogicalVector categorical, NumericVector unique, NumericVector state_weights = {});

@@ -77,6 +77,8 @@ computes on request. With
 \code{new_data}, predictions and errors are computed on those observations.
 Survival and multi-state probability scores account for censoring using
 inverse censoring probability weights estimated by the fitted tree.
+Survival and multi-state errors are computed a block of observations at a
+time, without a matrix of predictions for all observations.
 
 For left-truncated data, the weights are inverse probabilities of being
 observed, as described in the section on left truncation in \code{\link[=jftree]{jftree()}};

@@ -2,6 +2,17 @@
 #define TREE_MULTISTATE_H
 
 #include "Tree.h"
+#include <functional>
+
+/*
+  The errors of multi-state predictions are computed a block of observations at a time: computeErrorPredictions of a tree
+  or forest passes the occupation probabilities and observation-probability curves of observations begin, ..., end - 1
+  to an ErrorBlockConsumer, block after block in order of the observations, which scores them (see
+  MultistateScoreAccumulator). The block holds num_event_times * num_states occupation probabilities and one curve per
+  observation, row after row, so the memory of the errors does not grow with the number of observations.
+*/
+using ErrorBlockConsumer = std::function<void(size_t begin, size_t end, const double* occupation, const double* curves)>;
+// the number of observations in a block: errorBlockRows (helper.h)
 
 /*
   The time grids of a multi-state model, derived once from the training data. A fitted tree or forest keeps them, and the
@@ -121,7 +132,11 @@ public:
     return init_sources;
   }
 
-  vector<vector<double>> computeErrorPredictions(const Data& new_data = Data()); // computes only occupation and censoring predictions needed for scoring
+  /*
+    the occupation probabilities and observation-probability curves (on the full censoring grid) used by the errors,
+    passed to consume a block of observations at a time (see ErrorBlockConsumer)
+  */
+  void computeErrorPredictions(const Data& new_data, const ErrorBlockConsumer& consume);
 
   // when the censoring Kaplan-Meier estimators have to be populated after fitting
   void resizeKM() {
@@ -319,31 +334,62 @@ vector<size_t> computeResponseEventTimeIDsMultistate(const vector<double>& uniqu
 size_t observedEntryEventTimeID(const vector<double>& event_times, double entry_time);
 // the observed state of each path at each event time, from the raw response times (num_states where unobserved)
 vector<uint8_t> observedStateIDsMultistate(const Data& data, const vector<double>& event_times);
-// positions are those of data on the grids of the fitted model (as for the two functions below)
-vector<bool> computeStateIndicatorsMultistate(const Data& data, const MultistatePositions& positions);
+// the same for observation i only, written to the num_event_times values of result
+void observedStateIDsMultistate(const Data& data, const vector<double>& event_times, size_t i, uint8_t* result);
 
 // the observation-probability curve of a sample (indices may repeat) on the censoring grid
 vector<double> observationProbabilityCurve(const Data& data, const MultistatePositions& positions,
                                            const vector<size_t>& indices, bool& has_zero_entries);
 
-// inverse probability of observation weights for multi-state scores (one row of event-time weights per observation)
-vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions& positions,
-                                     const vector<double>& observation_probabilities);
 /*
-  as computeIPCWMultistate, from compressed curves: for each observation, the values H(t) at the event times (1 where no
-  censoring-grid time precedes the event time) followed by its left limit H(T-) at the observation's endpoint T (1 where
-  there is none), num_event_times + 1 values per observation instead of a complete curve on the censoring grid
+  The Brier, Kullback-Leibler and spherical scores of multi-state predictions at each event time and state (flattened as
+  time * num_states + state), each the sum over the scored observations of their inverse probability of observation
+  weighted losses. Observations are added one at a time and in order (add), so the sums do not depend on the blocks in
+  which the predictions arrive. data holds the scored observations and positions their positions on the grids of the
+  fitted model. An observation is added with its occupation probabilities on the event grid and its observation-
+  probability curve: on the full censoring grid, or with compressed curves (component aggregation) its values H(t) at
+  the event times (1 where no censoring-grid time precedes the event time) followed by its left limit H(T-) at its
+  endpoint T (1 where there is none), num_event_times + 1 values instead of a complete curve on the censoring grid
 */
-vector<double> computeIPCWMultistateCompressed(const Data& data, const MultistatePositions& positions,
-                                               const vector<double>& compressed_probabilities);
+class MultistateScoreAccumulator {
+public:
+  MultistateScoreAccumulator(const Data& data, const MultistatePositions& positions, const vector<double>& brier_weights,
+                             const vector<double>& kl_weights, const vector<double>& spherical_weights, bool compressed);
+  size_t occupationSize() const {
+    return num_event_times * num_states;
+  }
+  size_t curveSize() const {
+    return compressed ? num_event_times + 1 : positions.grid->censoring_times.size();
+  }
+  // adds observation i, which must follow the observation added before it
+  void add(size_t i, const double* occupation, const double* curve);
+  const vector<double>& brier() const {
+    return brier_scores;
+  }
+  const vector<double>& kl() const {
+    return kl_scores;
+  }
+  const vector<double>& spherical() const {
+    return spherical_scores;
+  }
 
-// error computations for multi-states
-vector<double> computeKLScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,
-                                   const vector<double>& occupation_probs, const vector<double>& state_weights);
-vector<double> computeBrierScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,
-                                      const vector<double>& occupation_probs, const vector<double>& state_weights);
-vector<double> computeSphericalScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,
-                                                  const vector<double>& occupation_probs, const vector<double>& state_weights);
+private:
+  const Data& data;
+  const MultistatePositions& positions;
+  const vector<double>& brier_weights;
+  const vector<double>& kl_weights;
+  const vector<double>& spherical_weights;
+  const bool compressed;
+  const size_t num_obs;
+  const size_t num_event_times;
+  const size_t num_states;
+  size_t next_observation = 0;
+  vector<double> weights;            // the inverse probability of observation weights of the current observation
+  vector<uint8_t> observed_states;   // its observed states at the event times (num_states where unobserved)
+  vector<double> brier_scores;
+  vector<double> kl_scores;
+  vector<double> spherical_scores;
+};
 
 // miscellaneous functions related to multi-states
 vector<double> occupationProbabilitiesCpp(const vector<double>& na, const vector<double>& init, size_t num_states, size_t num_estimators);

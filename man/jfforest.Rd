@@ -73,7 +73,9 @@ follows its power: real for \eqn{\xi \le 0}, non-negative counts at
 choose \code{"logrank"} (default), \code{"gehan"}, \code{"taroneware"}, \code{"approxlogrank"},
 \code{"conserve"}, \code{"petoprentice"} or \code{"flemingharrington"}. Choosing \code{"flemingharrington"}
 allows for specifying the weights, see the options \code{"fh_weights_a"} and
-\code{"fh_weights_b"}.}
+\code{"fh_weights_b"}. For survival and multi-state models, a split whose
+log-rank type statistic is zero, showing no difference between the
+daughters, is not made.}
 
 \item{mtry}{Number of randomly selected candidate features at each split.
 \code{NULL} uses \code{ceiling(sqrt(p))}, where \code{p} is the number of features.}
@@ -95,7 +97,9 @@ classification, and 500 for survival and multi-state models.}
 \item{honest}{Whether to use separate sets for choosing splits and
 estimating leaf predictions, each approximately half of the tree's
 sample. Defaults to \code{FALSE}, which uses the same observations for both
-tasks. See \code{double_bootstrap} for how these sets are sampled.}
+tasks. See \code{double_bootstrap} for how these sets are sampled. For survival
+and multi-state trees, a split that would leave a leaf without estimation
+observations is not made.}
 
 \item{swr}{Whether to sample with replacement. Defaults to \code{FALSE}.}
 
@@ -205,10 +209,7 @@ where \eqn{L_b(x)}{L_b(x)} is the leaf of \code{x} in tree \code{b},
 \eqn{c_{ib}(x)}{c_ib(x)} the number of times \code{i} belongs to the estimation
 sample of that leaf (its holdout sample for honest trees, with bootstrap
 multiplicities) and \eqn{|L_b(x)|}{|L_b(x)|} the size of that sample, so the
-weights sum to one (a leaf of an honest survival tree may have an empty
-estimation sample, and such trees are left out of \code{B}, whereas
-\code{aggregation = "estimator"} averages in the zero cumulative hazard of the
-empty leaf). The forest estimators are the leaf estimators of the
+weights sum to one. The forest estimators are the leaf estimators of the
 weighted sample: the Nelson--Aalen increments
 \eqn{\sum_i w_i dN_{ijk}(t) / \sum_i w_i Y_{ij}(t)}{sum_i w_i dN_ijk(t) / sum_i w_i Y_ij(t)}
 for the transitions from state \code{j} to \code{k} (or the deaths of survival data),

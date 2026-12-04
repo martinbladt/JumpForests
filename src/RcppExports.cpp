@@ -242,12 +242,12 @@ BEGIN_RCPP
 END_RCPP
 }
 // JFCppForestPredictTraining
-List JFCppForestPredictTraining(List& JFForest, bool compute_initial, bool compute_censoring);
+List JFCppForestPredictTraining(const List& JFForest, bool compute_initial, bool compute_censoring);
 RcppExport SEXP _JumpForests_JFCppForestPredictTraining(SEXP JFForestSEXP, SEXP compute_initialSEXP, SEXP compute_censoringSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< List& >::type JFForest(JFForestSEXP);
+    Rcpp::traits::input_parameter< const List& >::type JFForest(JFForestSEXP);
     Rcpp::traits::input_parameter< bool >::type compute_initial(compute_initialSEXP);
     Rcpp::traits::input_parameter< bool >::type compute_censoring(compute_censoringSEXP);
     rcpp_result_gen = Rcpp::wrap(JFCppForestPredictTraining(JFForest, compute_initial, compute_censoring));
@@ -302,23 +302,23 @@ BEGIN_RCPP
 END_RCPP
 }
 // JFCppForestErrorSurvivalExternal
-List JFCppForestErrorSurvivalExternal(List& JFForest);
+List JFCppForestErrorSurvivalExternal(const List& JFForest);
 RcppExport SEXP _JumpForests_JFCppForestErrorSurvivalExternal(SEXP JFForestSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< List& >::type JFForest(JFForestSEXP);
+    Rcpp::traits::input_parameter< const List& >::type JFForest(JFForestSEXP);
     rcpp_result_gen = Rcpp::wrap(JFCppForestErrorSurvivalExternal(JFForest));
     return rcpp_result_gen;
 END_RCPP
 }
 // JFCppForestErrorMultistateExternal
-List JFCppForestErrorMultistateExternal(List& JFForest, NumericVector state_weights);
+List JFCppForestErrorMultistateExternal(const List& JFForest, NumericVector state_weights);
 RcppExport SEXP _JumpForests_JFCppForestErrorMultistateExternal(SEXP JFForestSEXP, SEXP state_weightsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< List& >::type JFForest(JFForestSEXP);
+    Rcpp::traits::input_parameter< const List& >::type JFForest(JFForestSEXP);
     Rcpp::traits::input_parameter< NumericVector >::type state_weights(state_weightsSEXP);
     rcpp_result_gen = Rcpp::wrap(JFCppForestErrorMultistateExternal(JFForest, state_weights));
     return rcpp_result_gen;
@@ -557,6 +557,17 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// testSetErrorBlockRows
+int testSetErrorBlockRows(int rows);
+RcppExport SEXP _JumpForests_testSetErrorBlockRows(SEXP rowsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< int >::type rows(rowsSEXP);
+    rcpp_result_gen = Rcpp::wrap(testSetErrorBlockRows(rows));
+    return rcpp_result_gen;
+END_RCPP
+}
 
 static const R_CallMethodDef CallEntries[] = {
     {"_JumpForests_JFCppTree", (DL_FUNC) &_JumpForests_JFCppTree, 16},
@@ -593,6 +604,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_JumpForests_JFCppForestWeights", (DL_FUNC) &_JumpForests_JFCppForestWeights, 5},
     {"_JumpForests_testForestMembers", (DL_FUNC) &_JumpForests_testForestMembers, 1},
     {"_JumpForests_testForestLeafIDs", (DL_FUNC) &_JumpForests_testForestLeafIDs, 1},
+    {"_JumpForests_testSetErrorBlockRows", (DL_FUNC) &_JumpForests_testSetErrorBlockRows, 1},
     {NULL, NULL, 0}
 };
 

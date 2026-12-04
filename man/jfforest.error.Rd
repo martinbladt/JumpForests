@@ -27,10 +27,12 @@ Required only for evaluating multi-state models on new data; defaults
 to \code{NULL}.}
 
 \item{state_weights}{Multi-state error weights as described in \code{\link[=jfforest]{jfforest()}}.
-Without new data, \code{NULL} returns stored OOB errors when available,
-retaining the weights used during fitting. Supplying weights recomputes
-the OOB errors with those weights. With new data, or when OOB errors must
-first be computed, \code{NULL} uses the loss-specific defaults.}
+Without new data, \code{NULL} gives the OOB errors with the weights used
+during fitting (stored, or computed on request for a forest fitted with
+\code{save_predictions = FALSE}), and supplied weights recompute the OOB errors
+with those weights; the forest and its stored errors are not changed.
+With new data, \code{NULL} uses the loss-specific defaults, regardless of the
+weights used during fitting.}
 }
 \value{
 A named list of error metrics. Smaller losses are better; larger
@@ -78,6 +80,9 @@ predictions use all trees and errors are evaluated on those observations.
 Survival and multi-state probability scores account for censoring using
 inverse censoring probability weights. Training errors use OOB censoring
 estimates; new-data errors use censoring estimates from all trees.
+Survival and multi-state errors are computed a block of observations at a
+time, without a matrix of predictions for all observations, and computing
+errors does not change the forest.
 
 For left-truncated data, the weights are inverse probabilities of being
 observed, as described in the section on left truncation in \code{\link[=jfforest]{jfforest()}};

@@ -1379,233 +1379,179 @@ double MultistateTree::flemingHarrington(const vector<size_t>& num_jumps_daughte
 
 /*
   Error computations need occupation probabilities and censoring predictions, not one complete Nelson--Aalen matrix for
-  every observation. Compute an occupation curve once for each visited leaf and copy the much smaller curve to its rows.
-  This removes a num_states factor from the observation-level prediction memory used during scoring.
+  every observation. Compute an occupation curve once for each visited leaf and copy the much smaller curve to the rows
+  of its observations, a block of observations at a time.
 */
-vector<vector<double>> MultistateTree::computeErrorPredictions(const Data& new_data) {
+void MultistateTree::computeErrorPredictions(const Data& new_data, const ErrorBlockConsumer& consume) {
     bool new_data_provided = new_data.getNumberOfObs() != 0;
     size_t num_obs = new_data_provided ? new_data.getNumberOfObs() : data->getNumberOfObs();
     size_t occupation_size = num_unique_event_times * num_states;
+    const size_t block_rows = errorBlockRows(num_obs, occupation_size + num_censoring_times, 1);
 
-    vector<double> occupation_probabilities(num_obs * occupation_size);
-    vector<double> censoring(num_obs * num_censoring_times);
+    vector<double> occupation_probabilities(block_rows * occupation_size);
+    vector<double> censoring(block_rows * num_censoring_times);
     vector<vector<double>> occupation_cache(num_nodes);
 
-    for (size_t i = 0; i < num_obs; ++i) {
-        size_t leaf_id = new_data_provided ? predictionLeafID(new_data, i) : predictionLeafID(i);
-        vector<double>& leaf_occupation = occupation_cache[leaf_id];
+    for (size_t begin = 0; begin < num_obs; begin += block_rows) {
+        const size_t end = min(num_obs, begin + block_rows);
+        for (size_t i = begin; i < end; ++i) {
+            size_t leaf_id = new_data_provided ? predictionLeafID(new_data, i) : predictionLeafID(i);
+            vector<double>& leaf_occupation = occupation_cache[leaf_id];
 
-        // observations in the same leaf have identical Nelson--Aalen estimators and initial distributions
-        if (leaf_occupation.empty()) {
-            leaf_occupation = occupationProbabilitiesCpp(na[leaf_id], init_dist[leaf_id], num_states, 1);
+            // observations in the same leaf have identical Nelson--Aalen estimators and initial distributions
+            if (leaf_occupation.empty()) {
+                leaf_occupation = occupationProbabilitiesCpp(na[leaf_id], init_dist[leaf_id], num_states, 1);
+            }
+            copy(leaf_occupation.begin(), leaf_occupation.end(),
+                 occupation_probabilities.begin() + (i - begin) * occupation_size);
+
+            const vector<double>& leaf_censoring = KM_censoring_full[leaf_id];
+            copy(leaf_censoring.begin(), leaf_censoring.end(), censoring.begin() + (i - begin) * num_censoring_times);
         }
-        copy(leaf_occupation.begin(), leaf_occupation.end(),
-             occupation_probabilities.begin() + i * occupation_size);
-
-        const vector<double>& leaf_censoring = KM_censoring_full[leaf_id];
-        copy(leaf_censoring.begin(), leaf_censoring.end(), censoring.begin() + i * num_censoring_times);
+        consume(begin, end, occupation_probabilities.data(), censoring.data());
     }
-
-    vector<vector<double>> result;
-    result.reserve(2);
-    result.push_back(std::move(occupation_probabilities));
-    result.push_back(std::move(censoring));
-    return result;
 }
 
 // error estimation for multi-state trees
 //--------------------------------------------------------------------------------------
 
 /*
-  Inverse probability of observation weights for the multi-state scores, one row of weights on the event-time grid per
-  observation, each already divided by the number of observations. observation_probabilities holds one curve H on the
-  censoring grid per observation (the leaf or averaged leaf estimates). With entry time L, endpoint T and uncensored
-  meaning that the final state was reached (an absorption), an observation at event time t has weight
+  Inverse probability of observation weights for the multi-state scores, on the event-time grid, each already divided by
+  the number of scored observations. The curve H of an observation is its leaf or averaged leaf estimate of the
+  probability of being under observation. With entry time L, endpoint T and uncensored meaning that the final state was
+  reached (an absorption), an observation at event time t has weight
   * 1 / H(t) if L <= t < T (under observation and not yet absorbed),
   * 1 / H(T-) if T <= t, the endpoint is uncensored and the absorption was witnessed (L < T), with H(0-) := H(0) for an
     observation absorbed at time zero (entering at time zero in an absorbing state),
   * 0 otherwise: before entry, after censoring, or for an observation entering after time zero in an absorbing state.
   H(t) is the curve at the last censoring-grid time at or before t, and H(T-) the curve at the last grid time before T.
   Without left truncation, H is the censoring survival function and these are the usual inverse probability of
-  censoring weights, computed with the same floating-point operations as before.
+  censoring weights.
 */
-namespace {
-/*
-  the weights of computeIPCWMultistate, with the observation probabilities of an observation at an event time and just
-  before its endpoint given by probability_at(row, j) and probability_before_endpoint(row, endpoint)
-*/
-template <typename ProbabilityAt, typename ProbabilityBeforeEndpoint>
-vector<double> computeIPCWMultistateCore(const Data& data, const MultistatePositions& positions,
-                                         ProbabilityAt probability_at, ProbabilityBeforeEndpoint probability_before_endpoint) {
+MultistateScoreAccumulator::MultistateScoreAccumulator(const Data& data, const MultistatePositions& positions,
+                                                       const vector<double>& brier_weights,
+                                                       const vector<double>& kl_weights,
+                                                       const vector<double>& spherical_weights, bool compressed) :
+    data(data), positions(positions), brier_weights(brier_weights), kl_weights(kl_weights),
+    spherical_weights(spherical_weights), compressed(compressed), num_obs(data.getNumberOfObs()),
+    num_event_times(positions.grid->event_times.size()), num_states(data.getNumberOfStates()) {
+    if (positions.censoring_endpoint_ids.size() != num_obs) {
+        throw invalid_argument("The multi-state response positions do not match the data");
+    }
+    if (brier_weights.size() != num_states || kl_weights.size() != num_states ||
+        spherical_weights.size() != num_states) {
+        throw invalid_argument("The state weights do not match the number of states");
+    }
+    weights.assign(num_event_times, 0);
+    observed_states.assign(num_event_times, static_cast<uint8_t>(num_states));
+    brier_scores.assign(num_event_times * num_states, 0);
+    kl_scores.assign(num_event_times * num_states, 0);
+    spherical_scores.assign(num_event_times * num_states, 0);
+}
+
+void MultistateScoreAccumulator::add(size_t i, const double* occupation, const double* curve) {
+    if (i != next_observation || i >= num_obs) {
+        throw logic_error("The observations must be scored in order");
+    }
+    ++next_observation;
     const vector<double>& unique_event_times = positions.grid->event_times;
-    const size_t num_obs = data.getNumberOfObs();
-    const size_t num_unique_event_times = unique_event_times.size();
-    const vector<double>& times = data.getTimes();
-    const vector<size_t>& last_observed_times = data.getLastObservedTimes();
-    const vector<uint8_t>& censoring_states = data.getCensoringStates();
-    vector<double> weights(num_obs * num_unique_event_times, 0);
-
-    for (size_t row = 0; row < num_obs; ++row) {
-        const double time = times[last_observed_times[row]];
-        const double entry_time = data.getEntryTime(row);
-        const bool uncensored = censoring_states[row] == 0;
-        // an absorption is witnessed if it happens after entry; absorption at time zero follows an entry at time zero
-        const bool witnessed = uncensored && (time > entry_time || time == 0);
-
-        // H(T-): the curve at the last grid time before T, or H(0) for an absorption at time zero
-        const double censoring_before_event = probability_before_endpoint(row, time);
-
-        for (size_t j = 0; j < num_unique_event_times; ++j) {
-            // the state is unobserved before the entry time
-            if (unique_event_times[j] < entry_time) {
-                continue;
-            }
-            size_t index = row * num_unique_event_times + j;
-            if (time <= unique_event_times[j] && uncensored) {
-                if (witnessed && censoring_before_event > 0) {
-                    weights[index] = 1 / (num_obs * censoring_before_event);
-                }
-            }
-            else if (time > unique_event_times[j]) {
-                double cens = probability_at(row, j);
-                if (cens > 0) {
-                    weights[index] = 1 / (num_obs * cens);
-                }
-            }
-            // the remaining case (censored before the event time) has weight zero
-        }
-    }
-    return weights;
-}
-}
-
-vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions& positions,
-                                     const vector<double>& observation_probabilities) {
-    // the last grid time at or before each event time (num_censoring_times if there is none)
     const vector<size_t>& censoring_time_ids = positions.grid->event_censoring_time_ids;
-    const size_t num_obs = data.getNumberOfObs();
     const size_t num_censoring_times = positions.grid->censoring_times.size();
-    if (observation_probabilities.size() != num_obs * num_censoring_times) {
-        throw invalid_argument("The observation-probability curves do not match the observations and censoring grid");
-    }
-    if (positions.censoring_endpoint_ids.size() != num_obs) {
-        throw invalid_argument("The multi-state response positions do not match the data");
-    }
-    return computeIPCWMultistateCore(data, positions,
-        [&](size_t row, size_t j) {
-            return censoring_time_ids[j] == num_censoring_times ? 1.0 :
-                observation_probabilities[row * num_censoring_times + censoring_time_ids[j]];
-        },
-        [&](size_t row, double time) {
-            const size_t left_limit_id = positions.endpointLeftLimitID(row, time);
-            return left_limit_id < num_censoring_times ?
-                observation_probabilities[row * num_censoring_times + left_limit_id] : 1.0;
-        });
-}
 
-vector<double> computeIPCWMultistateCompressed(const Data& data, const MultistatePositions& positions,
-                                               const vector<double>& compressed_probabilities) {
-    const size_t num_obs = data.getNumberOfObs();
-    const size_t row_size = positions.grid->event_times.size() + 1;
-    if (compressed_probabilities.size() != num_obs * row_size) {
-        throw invalid_argument("The compressed observation probabilities do not match the observations and event times");
-    }
-    if (positions.censoring_endpoint_ids.size() != num_obs) {
-        throw invalid_argument("The multi-state response positions do not match the data");
-    }
-    return computeIPCWMultistateCore(data, positions,
-        [&](size_t row, size_t j) {
-            return compressed_probabilities[row * row_size + j];
-        },
-        [&](size_t row, double) {
-            return compressed_probabilities[row * row_size + row_size - 1];
-        });
-}
+    // the inverse probability of observation weights of observation i
+    const vector<double>& times = data.getTimes();
+    const double time = times[data.getLastObservedTimes()[i]];
+    const double entry_time = data.getEntryTime(i);
+    const bool uncensored = data.getCensoringStates()[i] == 0;
+    // an absorption is witnessed if it happens after entry; absorption at time zero follows an entry at time zero
+    const bool witnessed = uncensored && (time > entry_time || time == 0);
 
-// same function as above but where the occupation probabilities are instead given by a flattened vector
-vector<double> computeBrierScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,
-                                              const vector<double>& occupation_probs, const vector<double>& state_weights) {
-    size_t num_unique_event_times = unique_event_times.size();
-    size_t num_states = state_weights.size();
-    size_t num_obs = weights.size() / num_unique_event_times;
-    vector<double> brier(num_unique_event_times * num_states, 0);
+    // H(T-): the curve at the last grid time before T, or H(0) for an absorption at time zero
+    double censoring_before_event;
+    if (compressed) {
+        censoring_before_event = curve[num_event_times];
+    } else {
+        const size_t left_limit_id = positions.endpointLeftLimitID(i, time);
+        censoring_before_event = left_limit_id < num_censoring_times ? curve[left_limit_id] : 1.0;
+    }
 
-    for (size_t i = 0; i < num_obs; ++i) {
-        size_t obs_index = i * num_unique_event_times * num_states;
-        for (size_t t = 0; t < num_unique_event_times; ++t) {
-            size_t time_index = obs_index + t * num_states;
-            double ipcw = weights[i * num_unique_event_times + t];
-            if (ipcw == 0) {
-                continue;
+    fill(weights.begin(), weights.end(), 0);
+    for (size_t j = 0; j < num_event_times; ++j) {
+        // the state is unobserved before the entry time
+        if (unique_event_times[j] < entry_time) {
+            continue;
+        }
+        if (time <= unique_event_times[j] && uncensored) {
+            if (witnessed && censoring_before_event > 0) {
+                weights[j] = 1 / (num_obs * censoring_before_event);
             }
-            // difference to survival: need to compute a contribution to the score across all states
-            for (size_t j = 0; j < num_states; ++j) {
-                double residual = occupation_probs[time_index + j] - static_cast<double>(states_ind[time_index + j]);
-                brier[t * num_states + j] += ipcw * residual * residual * state_weights[j];
+        }
+        else if (time > unique_event_times[j]) {
+            double cens;
+            if (compressed) {
+                cens = curve[j];
+            } else {
+                cens = censoring_time_ids[j] == num_censoring_times ? 1.0 : curve[censoring_time_ids[j]];
+            }
+            if (cens > 0) {
+                weights[j] = 1 / (num_obs * cens);
+            }
+        }
+        // the remaining case (censored before the event time) has weight zero
+    }
+
+    fill(observed_states.begin(), observed_states.end(), static_cast<uint8_t>(num_states));
+    observedStateIDsMultistate(data, unique_event_times, i, observed_states.data());
+
+    // the Brier score: the weighted squared residuals of all states
+    for (size_t t = 0; t < num_event_times; ++t) {
+        const double ipcw = weights[t];
+        if (ipcw == 0) {
+            continue;
+        }
+        const double* probabilities = occupation + t * num_states;
+        for (size_t j = 0; j < num_states; ++j) {
+            double residual = probabilities[j] - (observed_states[t] == j ? 1.0 : 0.0);
+            brier_scores[t * num_states + j] += ipcw * residual * residual * brier_weights[j];
+        }
+    }
+
+    // the Kullback-Leibler score: the weighted logarithmic loss of the observed state
+    for (size_t t = 0; t < num_event_times; ++t) {
+        const double ipcw = weights[t];
+        if (ipcw == 0) {
+            continue;
+        }
+        const double* probabilities = occupation + t * num_states;
+        for (size_t j = 0; j < num_states; ++j) {
+            if (observed_states[t] == j && kl_weights[j] != 0) {
+                double occupation_probability = probabilityForLogScore(probabilities[j]);
+                kl_scores[t * num_states + j] -= ipcw * log(occupation_probability) * kl_weights[j];
             }
         }
     }
-    return brier;
-}
 
-// same function as above but where the occupation probabilities are instead given by a flattened vector
-vector<double> computeKLScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,
-                                           const vector<double>& occupation_probs, const vector<double>& state_weights) {
-    size_t num_unique_event_times = unique_event_times.size();
-    size_t num_states = state_weights.size();
-    size_t num_obs = weights.size() / num_unique_event_times;
-    vector<double> kl(num_unique_event_times * num_states, 0);
+    // the spherical score: one minus the weighted reward of the observed state
+    for (size_t t = 0; t < num_event_times; ++t) {
+        const double ipcw = weights[t];
+        if (ipcw == 0) {
+            continue;
+        }
+        const double* probabilities = occupation + t * num_states;
+        // compute the sum appearing in the denominator
+        double den = 0;
+        for (size_t j = 0; j < num_states; ++j) {
+            den += spherical_weights[j] * probabilities[j] * probabilities[j];
+        }
+        den = sqrt(den);
 
-    for (size_t i = 0; i < num_obs; ++i) {
-        size_t obs_index = i * num_unique_event_times * num_states;
-        for (size_t t = 0; t < num_unique_event_times; ++t) {
-            size_t time_index = obs_index + t * num_states;
-            double ipcw = weights[i * num_unique_event_times + t];
-            if (ipcw == 0) {
-                continue;
-            }
-            for (size_t j = 0; j < num_states; ++j) {
-                if (states_ind[time_index + j] && state_weights[j] != 0) {
-                    double occupation_probability = probabilityForLogScore(occupation_probs[time_index + j]);
-                    kl[t * num_states + j] -= ipcw * log(occupation_probability) * state_weights[j];
-                }
+        for (size_t j = 0; j < num_states; ++j) {
+            if (observed_states[t] == j) {
+                double reward = den > 0 ? spherical_weights[j] * probabilities[j] / den : 0;
+                spherical_scores[t * num_states + j] += ipcw * (1 - reward);
             }
         }
     }
-    return kl;
-}
-
-vector<double> computeSphericalScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,
-                                                  const vector<double>& occupation_probs, const vector<double>& state_weights) {
-    size_t num_unique_event_times = unique_event_times.size();
-    size_t num_states = state_weights.size();
-    size_t num_obs = weights.size() / num_unique_event_times;
-    vector<double> spherical(num_unique_event_times * num_states, 0);
-
-    for (size_t i = 0; i < num_obs; ++i) {
-        size_t obs_index = i * num_unique_event_times * num_states;
-        for (size_t t = 0; t < num_unique_event_times; ++t) {
-            size_t time_index = obs_index + t * num_states;
-            double ipcw = weights[i * num_unique_event_times + t];
-            if (ipcw == 0) {
-                continue;
-            }
-            // compute the sum appearing in the denominator
-            double den = 0;
-            for (size_t j = 0; j < num_states; ++j) {
-                den += state_weights[j] * occupation_probs[time_index + j] * occupation_probs[time_index + j];
-            }
-            den = sqrt(den);
-
-            for (size_t j = 0; j < num_states; ++j) {
-                if (states_ind[time_index + j]) {
-                    double reward = den > 0 ? state_weights[j] * occupation_probs[time_index + j] / den : 0;
-                    spherical[t * num_states + j] += ipcw * (1 - reward);
-                }
-            }
-        }
-    }
-    return spherical;
 }
 
 // miscellaneous functions related to multi-states
@@ -1863,68 +1809,60 @@ size_t observedEntryEventTimeID(const vector<double>& event_times, double entry_
   estimation: these move a transition after the last grid time back onto the grid (e.g. in new data) and keep the
   transitions of a path on distinct grid times (thinning, transitions at the same time). Here the state at event time t
   is the state after every transition at or before t, as for the inverse probability of observation weights
-  (computeIPCWMultistate). It is observed from the first event time at or after the entry time and, for a censored
+  (MultistateScoreAccumulator). It is observed from the first event time at or after the entry time and, for a censored
   path, up to the last event time at or before the censoring time
 */
-vector<uint8_t> observedStateIDsMultistate(const Data& data, const vector<double>& event_times) {
+void observedStateIDsMultistate(const Data& data, const vector<double>& event_times, size_t i, uint8_t* result) {
     const vector<double>& times = data.getTimes();
     const vector<uint8_t>& states = data.getStates();
     const vector<size_t>& last_observed_times = data.getLastObservedTimes();
     const vector<uint8_t>& censoring_states = data.getCensoringStates();
     const size_t max_response_length = data.getMaxResponseLength();
+    const size_t num_event_times = event_times.size();
+
+    // determine the actual response length from the padded data representation
+    const size_t response_offset = i * max_response_length;
+    size_t response_length = 1;
+    while (response_length < max_response_length && states[response_offset + response_length] != 0) {
+        ++response_length;
+    }
+
+    // the state of a censored path is observed up to the last event time at or before the censoring time
+    size_t end_id = num_event_times;
+    if (censoring_states[i] != 0) {
+        const double censoring_time = times[last_observed_times[i]];
+        end_id = static_cast<size_t>(
+            upper_bound(event_times.begin(), event_times.end(), censoring_time) - event_times.begin());
+    }
+
+    uint8_t current_state = states[response_offset] - 1;
+    size_t next_response_position = 1;
+    // the state of a left-truncated trajectory is not observed before it enters
+    for (size_t t = observedEntryEventTimeID(event_times, data.getEntryTime(i)); t < end_id; ++t) {
+        // transitions at or before t change the observed state at t, while a repeated final state only marks censoring
+        while (next_response_position < response_length) {
+            const size_t response_index = response_offset + next_response_position;
+            if (states[response_index] == states[response_index - 1]) {
+                ++next_response_position;
+                continue;
+            }
+            if (times[response_index] > event_times[t]) {
+                break;
+            }
+            current_state = states[response_index] - 1;
+            ++next_response_position;
+        }
+        result[t] = current_state;
+    }
+}
+
+vector<uint8_t> observedStateIDsMultistate(const Data& data, const vector<double>& event_times) {
     const size_t num_obs = data.getNumberOfObs();
     const size_t num_event_times = event_times.size();
     const uint8_t missing_state = data.getNumberOfStates();
     vector<uint8_t> result(num_obs * num_event_times, missing_state);
-
     for (size_t i = 0; i < num_obs; ++i) {
-        // determine the actual response length from the padded data representation
-        const size_t response_offset = i * max_response_length;
-        size_t response_length = 1;
-        while (response_length < max_response_length && states[response_offset + response_length] != 0) {
-            ++response_length;
-        }
-
-        // the state of a censored path is observed up to the last event time at or before the censoring time
-        size_t end_id = num_event_times;
-        if (censoring_states[i] != 0) {
-            const double censoring_time = times[last_observed_times[i]];
-            end_id = static_cast<size_t>(
-                upper_bound(event_times.begin(), event_times.end(), censoring_time) - event_times.begin());
-        }
-
-        uint8_t current_state = states[response_offset] - 1;
-        size_t next_response_position = 1;
-        // the state of a left-truncated trajectory is not observed before it enters
-        for (size_t t = observedEntryEventTimeID(event_times, data.getEntryTime(i)); t < end_id; ++t) {
-            // transitions at or before t change the observed state at t, while a repeated final state only marks censoring
-            while (next_response_position < response_length) {
-                const size_t response_index = response_offset + next_response_position;
-                if (states[response_index] == states[response_index - 1]) {
-                    ++next_response_position;
-                    continue;
-                }
-                if (times[response_index] > event_times[t]) {
-                    break;
-                }
-                current_state = states[response_index] - 1;
-                ++next_response_position;
-            }
-            result[i * num_event_times + t] = current_state;
-        }
-    }
-    return result;
-}
-
-// one true state indicator at each observed time (see observedStateIDsMultistate), flattened as (observation, time, state)
-vector<bool> computeStateIndicatorsMultistate(const Data& data, const MultistatePositions& positions) {
-    const size_t num_states = data.getNumberOfStates();
-    const vector<uint8_t> observed_states = observedStateIDsMultistate(data, positions.grid->event_times);
-    vector<bool> result(observed_states.size() * num_states, false);
-    for (size_t index = 0; index < observed_states.size(); ++index) {
-        if (observed_states[index] < num_states) {
-            result[index * num_states + observed_states[index]] = true;
-        }
+        observedStateIDsMultistate(data, event_times, i, result.data() + i * num_event_times);
     }
     return result;
 }
