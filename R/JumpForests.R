@@ -91,6 +91,17 @@
 #'   individual starts in state 1 for a three-state model), also without left 
 #'   truncation. `NULL` (the default) estimates the initial distribution from
 #'   the observations entering at time zero.
+#' @param save_predictions Whether to compute and store the training
+#'   predictions, censoring estimates and training errors when fitting
+#'   survival and multi-state trees. Defaults to `TRUE`. `FALSE` defers these
+#'   calculations: the corresponding fields are `NULL`, and
+#'   [jftree.predict()] and [jftree.error()] without `new_data` compute them
+#'   on request, with the same results as an eagerly fitted tree. This saves
+#'   memory and time on large data: the stored training censoring estimates
+#'   alone have one row per observation and one column per time in
+#'   `censoring.times` (every distinct entry, event and censoring time), and
+#'   the training errors need the same. Regression and classification trees
+#'   always store predictions and errors, regardless of this flag.
 #'
 #' @section Left truncation:
 #'   Multi-state observations may enter after time zero (delayed entry). An
@@ -163,14 +174,19 @@
 #'   observation used by the error weights (see the section on left
 #'   truncation), which reduce to
 #'   the censoring survival probabilities without truncation; `NaN` marks times
-#'   at which a leaf cannot estimate it.
+#'   at which a leaf cannot estimate it. For survival and multi-state trees
+#'   fitted with `save_predictions = FALSE`, the prediction, censoring and
+#'   training-error fields are `NULL`; see `save_predictions`.
 #' @md
 #' @export
 #'
 # the main function for fitting trees (feature_data is only relevant for multi-state trees in which case data is a list and not a data.frame)
 jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = NULL, min_node_size = NULL, max_depth = NULL, nsplits = 10,
                    honest = FALSE, seed = NULL, num_event_times = 0, state_weights = NULL, fh_weights_a = NULL, fh_weights_b = NULL, splitrule_par = NULL,
-                   initial_distribution = NULL) {
+                   initial_distribution = NULL, save_predictions = TRUE) {
+  if (!is.logical(save_predictions) || length(save_predictions) != 1L || is.na(save_predictions)) {
+    stop("save_predictions must be TRUE or FALSE")
+  }
   lhs <- as.character(formula[[2]])
   splitrule_par <- normalize_splitrule_par(splitrule_par)
   max_depth <- normalize_max_depth(max_depth)
@@ -289,7 +305,7 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
 
     result <- JFCppTree(3, processed_data$data, mtry, min_node_size, max_depth, nsplits, splitrule, honest,
                         response_indices, feature_indices, processed_data$categorical,
-                        processed_data$unique_values, seed, num_event_times, splitrule_par)
+                        processed_data$unique_values, seed, num_event_times, splitrule_par, save_predictions)
     result$categorical.levels <- processed_data$categorical_levels
     class(result) <- c("jf_tree", "list")
     return(result)
@@ -341,8 +357,13 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
     result <- JFCppTreeMultistate(data, max_response_length, num_states, processed_data$data,
                           mtry, min_node_size, max_depth, nsplits, splitrule, honest, feature_indices,
                           processed_data$categorical, processed_data$unique_values, seed,
-                          state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution)
+                          state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution,
+                          save_predictions)
     inform_left_truncation(jump, initial_distribution)
+    if (!save_predictions) {
+      # the training errors computed on request use the weights supplied here, as eager fitting does
+      result$state.weights <- state_weights
+    }
     result$categorical.levels <- processed_data$categorical_levels
     result$num.states <- num_states
     result$predictions <- as_jf_multistate_predictions(
@@ -363,7 +384,8 @@ jftree <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = 
 #'   not needed; extra columns are ignored. Non-missing categorical values
 #'   must occur in the training levels. Missing feature values are sent to the
 #'   right daughter at each split on that feature. `NULL` returns
-#'   training predictions.
+#'   training predictions, computed on request (only the requested estimates)
+#'   for a tree fitted with `save_predictions = FALSE`.
 #' @param compute_censoring Whether to return censoring survival probabilities
 #'   estimated by leaf Kaplan-Meier estimators (for left-truncated data, the
 #'   probabilities of being under observation; see [jftree()]). Defaults to
@@ -422,22 +444,33 @@ jftree.predict <- function(tree_list, new_data = NULL, compute_censoring = FALSE
   }
   # if data is not supplied, return predictions based on training data
   if (is.null(new_data)) {
+    # a survival or multi-state tree fitted with save_predictions = FALSE computes the requested estimates now
+    deferred <- tree_list$tree.type %in% c("Survival", "Multi-state") && is.null(tree_list$predictions)
     if (tree_list$tree.type == "Multi-state") {
+      if (deferred) {
+        training <- JFCppTreePredictTraining(tree_list, compute_initial, compute_censoring)
+        training_init <- training[["predictions.init"]]
+      } else {
+        training <- tree_list
+        training_init <- tree_list[["init"]]
+      }
       predictions <- as_jf_multistate_predictions(
-        tree_list$predictions, tree_list$unique.event.times, num_states, model_type = "tree")
+        training[["predictions"]], tree_list$unique.event.times, num_states, model_type = "tree")
       if (!compute_initial && !compute_censoring) {
         return(predictions)
       }
       result <- list(predictions = predictions)
       if (compute_initial) {
-        result$init <- tree_list$init
+        result$init <- training_init
       }
       if (compute_censoring) {
-        result$censoring <- tree_list$censoring
-        result$censoring.full <- tree_list$censoring.full
-        result$censoring.times <- tree_list$censoring.times
+        result$censoring <- training[["censoring"]]
+        result$censoring.full <- training[["censoring.full"]]
+        result$censoring.times <- training[["censoring.times"]]
       }
       return(as_jf_multistate_prediction_result(result, model_type = "tree"))
+    } else if (deferred) {
+      return(JFCppTreePredictTraining(tree_list, FALSE, FALSE)$predictions)
     } else {
       return(tree_list$predictions)
     }
@@ -498,10 +531,12 @@ jftree.predict <- function(tree_list, new_data = NULL, compute_censoring = FALSE
 #'   to `NULL`.
 #' @param state_weights Multi-state error weights as described in [jftree()].
 #'   With new data, `NULL` uses the loss-specific defaults, regardless of
-#'   weights used during fitting. Without new data, stored errors are returned
-#'   and this argument is ignored.
+#'   weights used during fitting. Without new data, the training errors use
+#'   the weights supplied when fitting and this argument is ignored.
 #'
-#' @details Without `new_data`, errors are the stored training errors. With
+#' @details Without `new_data`, errors are the stored training errors, which
+#'   a survival or multi-state tree fitted with `save_predictions = FALSE`
+#'   computes on request. With
 #'   `new_data`, predictions and errors are computed on those observations.
 #'   Survival and multi-state probability scores account for censoring using
 #'   inverse censoring probability weights estimated by the fitted tree.
@@ -568,11 +603,26 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
                   "confusion.matrix" = tree_list$confusion))
     }
     if (tree_list$tree.type == "Survival") {
+      # a tree fitted with save_predictions = FALSE computes its training errors now
+      if (is.null(tree_list$C.error)) {
+        return(JFCppTreeErrorTraining(tree_list, numeric(0)))
+      }
       return(list("C.error" = tree_list$C.error, "IBS.error" = tree_list$ibs, "normalised.IBS.error" = tree_list$ibs.normalised,
                   "IKL.error" = tree_list$ikl, "normalised.IKL.error" = tree_list$ikl.normalised))
     }
     if (tree_list$tree.type == "Multi-state") {
       stop_if_observation_unestimable(tree_list, "jftree.error", "Training errors")
+      # a tree fitted with save_predictions = FALSE computes its training errors now, with the weights used when fitting
+      if (is.null(tree_list$ibs)) {
+        weights <- tree_list$state.weights
+        if (is.null(weights)) {
+          weights <- numeric(0)
+        }
+        errors <- JFCppTreeErrorTraining(tree_list, weights)
+        tree_list$ibs <- errors$IBS.error
+        stop_if_observation_unestimable(tree_list, "jftree.error", "Training errors")
+        return(errors)
+      }
       return(list("IBS.error" = tree_list$ibs, "normalised.IBS.error" = tree_list$ibs.normalised,
                   "IKL.error" = tree_list$ikl, "normalised.IKL.error" = tree_list$ikl.normalised,
                   "IS.error" = tree_list$is, "normalised.IS.error" = tree_list$is.normalised))
@@ -1867,10 +1917,13 @@ print_tree <- function(tree_list, full = FALSE) {
       cat("Unique event times:", tree_list$unique.event.times, "\n")
     }
     print_survival_entry_information(tree_list)
-    cat("Training error (C-index):",tree_list$C.error, "\n")
-    if (isTRUE(tree_list$left.truncation) && isTRUE(is.na(tree_list$ibs))) {
+    if (is.null(tree_list$C.error)) {
+      cat("Training errors: not computed (save_predictions = FALSE); see jftree.error()\n")
+    } else if (isTRUE(tree_list$left.truncation) && isTRUE(is.na(tree_list$ibs))) {
+      cat("Training error (C-index):",tree_list$C.error, "\n")
       cat("Training errors (IBS, IKL): unavailable (no observation in the estimation sample enters at time zero)\n")
     } else {
+      cat("Training error (C-index):",tree_list$C.error, "\n")
       cat("Training error (IBS):", tree_list$ibs, "\n")
       cat("Training error (normalised IBS):", tree_list$ibs.normalised, "\n")
       cat("Training error (IKL):", tree_list$ikl, "\n")
@@ -1884,6 +1937,8 @@ print_tree <- function(tree_list, full = FALSE) {
     print_entry_information(tree_list)
     if (isTRUE(tree_list$left.truncation) && isTRUE(tree_list$num.zero.entries == 0)) {
       cat("Training errors: unavailable (no trajectory enters at time zero)\n")
+    } else if (is.null(tree_list$ibs)) {
+      cat("Training errors: not computed (save_predictions = FALSE); see jftree.error()\n")
     } else {
       cat("Training error (IBS):", tree_list$ibs, "\n")
       cat("Training error (normalised IBS):", tree_list$ibs.normalised, "\n")

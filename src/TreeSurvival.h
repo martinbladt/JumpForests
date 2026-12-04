@@ -89,6 +89,7 @@ private:
   vector<vector<double>> KM_censoring;      // the Kaplan-Meier estimate at the unique_event_times for the censoring distribution
   vector<vector<double>> KM_censoring_full; // the Kaplan-Meier estimate at the censoring_times for the censoring distribution
   vector<size_t> censoring_indices;         // estimation sample retained when censoring estimators are computed lazily
+  bool censoring_km_ready = false;          // the leaf censoring curves exist (computed while growing or lazily)
   /*
     left truncation only: the positions of the data on the grids (shared by a forest), needed while growing and until
     the leaf curves exist, and the observation-probability curves of the nearest ancestors with entries at time zero
@@ -166,6 +167,7 @@ private:
     removal_time_ids.reset();
     // the positions and fallback curves are kept until the leaf curves exist (see computeCensoringKMLazy)
     if (save_predictions) {
+      censoring_km_ready = true;
       entry_positions.reset();
       vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
     }

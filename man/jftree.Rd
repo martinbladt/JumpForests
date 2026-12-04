@@ -20,7 +20,8 @@ jftree(
   fh_weights_a = NULL,
   fh_weights_b = NULL,
   splitrule_par = NULL,
-  initial_distribution = NULL
+  initial_distribution = NULL,
+  save_predictions = TRUE
 )
 }
 \arguments{
@@ -125,6 +126,18 @@ the estimated initial distribution (for example \code{c(1, 0, 0)} when every
 individual starts in state 1 for a three-state model), also without left
 truncation. \code{NULL} (the default) estimates the initial distribution from
 the observations entering at time zero.}
+
+\item{save_predictions}{Whether to compute and store the training
+predictions, censoring estimates and training errors when fitting
+survival and multi-state trees. Defaults to \code{TRUE}. \code{FALSE} defers these
+calculations: the corresponding fields are \code{NULL}, and
+\code{\link[=jftree.predict]{jftree.predict()}} and \code{\link[=jftree.error]{jftree.error()}} without \code{new_data} compute them
+on request, with the same results as an eagerly fitted tree. This saves
+memory and time on large data: the stored training censoring estimates
+alone have one row per observation and one column per time in
+\code{censoring.times} (every distinct entry, event and censoring time), and
+the training errors need the same. Regression and classification trees
+always store predictions and errors, regardless of this flag.}
 }
 \value{
 A fitted tree object as a list with class \code{jf_tree}. Use \code{print()}
@@ -139,7 +152,9 @@ are instead the leaf estimates of the probability of being under
 observation used by the error weights (see the section on left
 truncation), which reduce to
 the censoring survival probabilities without truncation; \code{NaN} marks times
-at which a leaf cannot estimate it.
+at which a leaf cannot estimate it. For survival and multi-state trees
+fitted with \code{save_predictions = FALSE}, the prediction, censoring and
+training-error fields are \code{NULL}; see \code{save_predictions}.
 }
 \description{
 Fits a single regression, classification, survival, or multi-state tree.

@@ -19,7 +19,8 @@ with the same variable types as the training data. Response columns are
 not needed; extra columns are ignored. Non-missing categorical values
 must occur in the training levels. Missing feature values are sent to the
 right daughter at each split on that feature. \code{NULL} returns
-training predictions.}
+training predictions, computed on request (only the requested estimates)
+for a tree fitted with \code{save_predictions = FALSE}.}
 
 \item{compute_censoring}{Whether to return censoring survival probabilities
 estimated by leaf Kaplan-Meier estimators (for left-truncated data, the

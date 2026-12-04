@@ -14,14 +14,15 @@ using namespace Rcpp;
 List JFCppTree(unsigned int tree_type, DataFrame df, unsigned int mtry, unsigned int min_node_size, double max_depth, unsigned int nsplits, CharacterVector splitrule,
                bool honest, NumericVector response_indices, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, 
                unsigned int seed, size_t num_event_times,
-               NumericVector splitrule_par);
+               NumericVector splitrule_par, bool save_predictions);
 List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth,
                unsigned int nsplits, CharacterVector splitrule, bool honest, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, 
                unsigned int seed, NumericVector state_weights = {}, size_t num_event_times = 0, NumericVector fh_weights_a = {}, NumericVector fh_weights_b = {},
-               NumericVector initial_distribution = {});
+               NumericVector initial_distribution = {}, bool save_predictions = true);
 
 // prediction with trees
 void JFCppTreePredict(List& JFTree);
+List treeTrainingPredictions(const List& JFTree, bool compute_initial, bool compute_censoring);
 NumericMatrix JFCppTreePredict(const List& JFTree, DataFrame df, NumericVector feature_indices, LogicalVector categorical, NumericVector unique);
 List JFCppTreePredictCensoring(const List& JFTree, DataFrame df, NumericVector feature_indices, LogicalVector categorical, NumericVector unique);
 List JFCppTreePredictMultistate(const List& JFTree, DataFrame df, NumericVector feature_indices,

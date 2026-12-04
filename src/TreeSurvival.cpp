@@ -714,6 +714,10 @@ bool SurvivalTree::censoringCurvesAvailable() const {
 
 // computes censoring estimators after fitting from the same estimation sample used by eager fitting
 void SurvivalTree::computeCensoringKMLazy() {
+    // the estimation sample is released below, so the curves can only be computed once
+    if (censoring_km_ready) {
+        return;
+    }
     KM_censoring.assign(num_nodes, vector<double>());
     KM_censoring_full.assign(num_nodes, vector<double>());
 
@@ -731,6 +735,7 @@ void SurvivalTree::computeCensoringKMLazy() {
     vector<size_t>().swap(censoring_indices);
     entry_positions.reset();
     vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
+    censoring_km_ready = true;
 }
 
 // splitting rules for survival trees

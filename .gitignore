@@ -11,3 +11,4 @@ DecisionTreePlots/df_normality_tree_tests.txt
 testing/Articles/Discrete/Data/*/time_dependent_expected_errors_n*.txt
 tests/
 removed.cpp
+manuscript2/

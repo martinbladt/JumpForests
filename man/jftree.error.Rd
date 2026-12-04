@@ -29,8 +29,8 @@ to \code{NULL}.}
 
 \item{state_weights}{Multi-state error weights as described in \code{\link[=jftree]{jftree()}}.
 With new data, \code{NULL} uses the loss-specific defaults, regardless of
-weights used during fitting. Without new data, stored errors are returned
-and this argument is ignored.}
+weights used during fitting. Without new data, the training errors use
+the weights supplied when fitting and this argument is ignored.}
 }
 \value{
 A named list of error metrics. Smaller losses are better; larger
@@ -71,7 +71,9 @@ uniform-probability normalisation used for classification Brier scores.
 Compute tree prediction error
 }
 \details{
-Without \code{new_data}, errors are the stored training errors. With
+Without \code{new_data}, errors are the stored training errors, which
+a survival or multi-state tree fitted with \code{save_predictions = FALSE}
+computes on request. With
 \code{new_data}, predictions and errors are computed on those observations.
 Survival and multi-state probability scores account for censoring using
 inverse censoring probability weights estimated by the fitted tree.

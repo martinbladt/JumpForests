@@ -337,6 +337,24 @@ void saveUnavailableMultistateScores(List& model) {
   model["is.normalised"] = NA_REAL;
 }
 
+/*
+  a survival or multi-state tree fitted with save_predictions = FALSE: its training predictions, censoring curves and
+  training errors exist only once requested (see JFCppTreePredictTraining and JFCppTreeErrorTraining)
+*/
+void saveDeferredTreeFields(List& tree) {
+  string type = as<string>(tree["tree.type"]);
+  vector<string> fields = {"predictions", "censoring", "censoring.full", "censoring.times", "bs", "kl", "ibs",
+                           "ibs.normalised", "ikl", "ikl.normalised"};
+  if (type == "Survival") {
+    fields.insert(fields.end(), {"predictions.km", "outcomes", "C.error"});
+  } else {
+    fields.insert(fields.end(), {"init", "spherical", "is", "is.normalised"});
+  }
+  for (const string& field : fields) {
+    tree[field] = R_NilValue;
+  }
+}
+
 // the integrated errors returned to R
 List multistateErrorList(const MultistateScores& scores) {
   return List::create(
@@ -407,7 +425,8 @@ tree_type:
 // [[Rcpp::export]]
 List JFCppTree(unsigned int tree_type, DataFrame df, unsigned int mtry, unsigned int min_node_size, double max_depth, unsigned int nsplits, CharacterVector splitrule,
                bool honest, NumericVector response_indices, NumericVector feature_indices, LogicalVector categorical, NumericVector unique, 
-               unsigned int seed, size_t num_event_times = 0, NumericVector splitrule_par = NumericVector()) {
+               unsigned int seed, size_t num_event_times = 0, NumericVector splitrule_par = NumericVector(),
+               bool save_predictions = true) {
   
   // convert the input to C++ vectors
   vector<size_t> response_indices_cpp = as<vector<size_t>>(response_indices);
@@ -580,12 +599,12 @@ List JFCppTree(unsigned int tree_type, DataFrame df, unsigned int mtry, unsigned
     SurvivalTree* tree;
     if (!honest) {
       tree = new SurvivalTree(unique_event_times_ptr, response_event_time_ids_ptr, true_event_time_ids_ptr,
-        std::move(subset_indices_cpp), true, {}, censoring_times_ptr);
+        std::move(subset_indices_cpp), save_predictions, {}, censoring_times_ptr);
     } else {
       mt19937 rng(seed + 1);
       pair<vector<size_t>, vector<size_t>> partition = partitionHonesty(subset_indices_cpp, rng);
       tree = new SurvivalTree(unique_event_times_ptr, response_event_time_ids_ptr, true_event_time_ids_ptr,
-        std::move(partition.first), true, std::move(partition.second), censoring_times_ptr);
+        std::move(partition.first), save_predictions, std::move(partition.second), censoring_times_ptr);
       tree->setRNG(rng);
     }
     
@@ -601,10 +620,15 @@ List JFCppTree(unsigned int tree_type, DataFrame df, unsigned int mtry, unsigned
     result["left.truncation"] = data->isLeftTruncated();
     result["num.zero.entries"] = static_cast<double>(data->getNumberOfZeroEntries());
     result["Tree"] = survival_tree;                 // add the tree (as a pointer, only to be used for prediction in C++)
-    JFCppTreePredict(result);                       // compute and save predictions on the data
-    // compute and save error estimate (the scores are unavailable for left-truncated data without entries at time zero)
-    JFCppTreeErrorSurvival(result, times, ind, true_unique_event_times, true_response_event_time_ids,
-                           survivalEntryTimes(*data), survivalScoresAvailable(*data, *tree));
+    if (save_predictions) {
+      JFCppTreePredict(result);                     // compute and save predictions on the data
+      // compute and save error estimate (the scores are unavailable for left-truncated data without entries at time zero)
+      JFCppTreeErrorSurvival(result, times, ind, true_unique_event_times, true_response_event_time_ids,
+                             survivalEntryTimes(*data), survivalScoresAvailable(*data, *tree));
+    } else {
+      // training predictions, censoring curves and errors are computed on request (see JFCppTreePredictTraining)
+      saveDeferredTreeFields(result);
+    }
 
     // save information about the tree itself
     result["num.nodes"] = tree->getNumberOfNodes();
@@ -618,7 +642,7 @@ List JFCppTree(unsigned int tree_type, DataFrame df, unsigned int mtry, unsigned
 List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth,
                  unsigned int nsplits, CharacterVector splitrule, bool honest, NumericVector feature_indices, LogicalVector categorical, NumericVector unique,
                  unsigned int seed, NumericVector state_weights, size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b,
-                 NumericVector initial_distribution) {
+                 NumericVector initial_distribution, bool save_predictions) {
 
   // convert the input to C++ vectors
   vector<size_t> feature_indices_cpp = as<vector<size_t>>(feature_indices);
@@ -670,13 +694,13 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
   unique_ptr<MultistateTree> tree;
   if (!honest) {
     tree = make_unique<MultistateTree>(
-      positions, subset_indices_cpp, num_states, true, vector<size_t>(), nullptr, fh_weights.a, fh_weights.b,
+      positions, subset_indices_cpp, num_states, save_predictions, vector<size_t>(), nullptr, fh_weights.a, fh_weights.b,
       supplied_initial);
   } else {
     mt19937 rng(seed + 1);
     pair<vector<size_t>, vector<size_t>> partition = partitionHonesty(subset_indices_cpp, rng);
     tree = make_unique<MultistateTree>(
-      positions, partition.first, num_states, true, partition.second, nullptr, fh_weights.a, fh_weights.b,
+      positions, partition.first, num_states, save_predictions, partition.second, nullptr, fh_weights.a, fh_weights.b,
       supplied_initial);
     tree->setRNG(rng);
   }
@@ -696,16 +720,22 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
   result["tree.type"] = "Multi-state";
   result["unique.event.times"] = unique_event_times_R;
   result["Tree"] = multistate_tree;               // add the tree (as a pointer, only to be used for prediction in C++)
-  JFCppTreePredict(result);                       // compute and save predictions on the data
 
   MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
 
-  // compute and save error estimate (unavailable for left-truncated data without entries at time zero)
-  if (observationProbabilitiesEstimable(*data) && observationCurvesAvailable(*tree_raw)) {
-    saveMultistateScores(result, scoreMultistate(*data, *positions, tree_raw->computeErrorPredictions(), score_weights),
-                         grid->event_times.size());
+  if (save_predictions) {
+    JFCppTreePredict(result);                     // compute and save predictions on the data
+
+    // compute and save error estimate (unavailable for left-truncated data without entries at time zero)
+    if (observationProbabilitiesEstimable(*data) && observationCurvesAvailable(*tree_raw)) {
+      saveMultistateScores(result, scoreMultistate(*data, *positions, tree_raw->computeErrorPredictions(), score_weights),
+                           grid->event_times.size());
+    } else {
+      saveUnavailableMultistateScores(result);
+    }
   } else {
-    saveUnavailableMultistateScores(result);
+    // training predictions, censoring curves and errors are computed on request (see JFCppTreePredictTraining)
+    saveDeferredTreeFields(result);
   }
 
   // save information about the tree itself
@@ -761,40 +791,82 @@ void JFCppTreePredict(List& JFTree) {
     JFTree["predictions.prob"] = predictions_prob;
   }
   if (type == "Survival") {
+    List training = treeTrainingPredictions(JFTree, false, true);
+    NumericMatrix predictions = training["predictions"];
+    JFTree["predictions"] = predictions;
+    JFTree["predictions.km"] = KaplanMeier(predictions);
+    JFTree["censoring"] = training["censoring"];
+    JFTree["censoring.full"] = training["censoring.full"];
+    JFTree["censoring.times"] = training["censoring.times"];
+  }
+
+  if (type == "Multi-state") {
+    List training = treeTrainingPredictions(JFTree, true, true);
+    JFTree["predictions"] = training["predictions"];
+    JFTree["init"] = training["predictions.init"];
+    JFTree["censoring"] = training["censoring"];
+    JFTree["censoring.full"] = training["censoring.full"];
+    JFTree["censoring.times"] = training["censoring.times"];
+  }
+}
+
+/*
+  Training predictions of a survival or multi-state tree from the leaf of every training observation, saved while
+  growing. The predictions are always computed; the initial distributions (multi-state only) and the leaf censoring
+  curves (the probabilities of being under observation for left-truncated data) only on request. The curves are first
+  computed from the leaves' estimation samples if the tree was fitted with save_predictions = FALSE. Eager fitting uses
+  this function as well, so both give identical results. The returned fields are those of JFCppTreePredictMultistate.
+*/
+List treeTrainingPredictions(const List& JFTree, bool compute_initial, bool compute_censoring) {
+  string type = as<string>(JFTree["tree.type"]);
+  size_t num_obs = as<size_t>(JFTree["num.obs"]);
+
+  if (type == "Survival") {
     SurvivalTree* tree = ((XPtr<SurvivalTree>) JFTree["Tree"]).get();
+    if (compute_censoring) {
+      tree->computeCensoringKMLazy();
+    }
     const vector<size_t>& true_event_time_ids = tree->getTrueEventTimeIDs();
     size_t num_unique_event_times = true_event_time_ids.size();
     size_t num_censoring_times = tree->getCensoringTimes().size();
     NumericMatrix predictions(num_obs, num_unique_event_times);
-    NumericMatrix censoring(num_obs, num_unique_event_times);
-    NumericMatrix censoring_full(num_obs, num_censoring_times);
+    NumericMatrix censoring(compute_censoring ? num_obs : 0, compute_censoring ? num_unique_event_times : 0);
+    NumericMatrix censoring_full(compute_censoring ? num_obs : 0, compute_censoring ? num_censoring_times : 0);
     const vector<size_t>& leaf_ids = tree->getPredictionNodeIDs();
     const vector<vector<double>>& chf = tree->getCHF();
     const vector<vector<double>>& km_censoring = tree->getKMCensoring();
     const vector<vector<double>>& km_censoring_full = tree->getKMCensoringFull();
 
     // we saved the corresponding terminal node ID for every observation
-    for (int i = 0; i < num_obs; ++i) {
+    for (size_t i = 0; i < num_obs; ++i) {
       size_t leaf_id = leaf_ids[i];
       const vector<double>& pred = chf[leaf_id];
-      const vector<double>& cens = km_censoring[leaf_id];
       for (size_t t = 0; t < num_unique_event_times; ++t) {
-        size_t event_time_id = true_event_time_ids[t];
-        predictions(i, t) = pred[event_time_id];
-        censoring(i, t) = cens[event_time_id];
+        predictions(i, t) = pred[true_event_time_ids[t]];
       }
-      copy(km_censoring_full[leaf_id].begin(), km_censoring_full[leaf_id].end(), censoring_full.row(i).begin());
+      if (compute_censoring) {
+        const vector<double>& cens = km_censoring[leaf_id];
+        for (size_t t = 0; t < num_unique_event_times; ++t) {
+          censoring(i, t) = cens[true_event_time_ids[t]];
+        }
+        copy(km_censoring_full[leaf_id].begin(), km_censoring_full[leaf_id].end(), censoring_full.row(i).begin());
+      }
     }
-    
-    JFTree["predictions"] = predictions;
-    JFTree["predictions.km"] = KaplanMeier(predictions);
-    JFTree["censoring"] = censoring;
-    JFTree["censoring.full"] = censoring_full;
-    JFTree["censoring.times"] = tree->getCensoringTimes();
+
+    List result = List::create(Named("predictions") = predictions);
+    if (compute_censoring) {
+      result["censoring"] = censoring;
+      result["censoring.full"] = censoring_full;
+      result["censoring.times"] = tree->getCensoringTimes();
+    }
+    return result;
   }
 
   if (type == "Multi-state") {
     MultistateTree* tree = ((XPtr<MultistateTree>) JFTree["Tree"]).get();
+    if (compute_censoring) {
+      tree->computeCensoringKMLazy();
+    }
     size_t num_states = tree->getData()->getNumberOfStates();
     size_t num_unique_event_times = tree->getNumberOfUniqueEventTimes();
     size_t num_censoring_times = tree->getCensoringTimes().size();
@@ -804,12 +876,13 @@ void JFCppTreePredict(List& JFTree) {
     const vector<vector<double>>& cens = tree->getKMCensoring();
     const vector<vector<double>>& cens_full = tree->getKMCensoringFull();
 
-    List predictions(num_obs);                                  // each prediction is a list of matrices
-    List predictions_init(num_obs);                             // each predicted initial distribution is a vector
-    NumericMatrix censoring(num_obs, num_unique_event_times);   // a matrix with the KM estimator for observation i along the i'th row
-    NumericMatrix censoring_full(num_obs, num_censoring_times);
-    List prediction_cache(na.size());                           // R predictions are materialised once for each visited leaf
-    List initial_cache(init.size());
+    List predictions(num_obs);                                   // each prediction is a list of matrices
+    List predictions_init(compute_initial ? num_obs : 0);        // optional outputs are not allocated unless requested
+    // a matrix with the KM estimator for observation i along the i'th row
+    NumericMatrix censoring(compute_censoring ? num_obs : 0, compute_censoring ? num_unique_event_times : 0);
+    NumericMatrix censoring_full(compute_censoring ? num_obs : 0, compute_censoring ? num_censoring_times : 0);
+    List prediction_cache(na.size());                            // R predictions are materialised once for each visited leaf
+    List initial_cache(compute_initial ? init.size() : 0);
 
     // we saved the corresponding terminal node ID for every observation
     for (size_t i = 0; i < num_obs; ++i) {
@@ -824,26 +897,43 @@ void JFCppTreePredict(List& JFTree) {
         }
         prediction_cache[leaf_id] = leaf_prediction;
 
-        const vector<double>& leaf_initial = init[leaf_id];
-        initial_cache[leaf_id] = NumericVector(leaf_initial.begin(), leaf_initial.end());
+        if (compute_initial) {
+          const vector<double>& leaf_initial = init[leaf_id];
+          initial_cache[leaf_id] = NumericVector(leaf_initial.begin(), leaf_initial.end());
+        }
       }
 
       // observations in one leaf can safely share the same immutable R prediction until R's copy-on-write is triggered
       predictions[i] = prediction_cache[leaf_id];
-      predictions_init[i] = initial_cache[leaf_id];
+      if (compute_initial) {
+        predictions_init[i] = initial_cache[leaf_id];
+      }
 
       // save censoring KM estimator
-      const vector<double>& cens_pred = cens[leaf_id];
-      copy(cens_pred.begin(), cens_pred.end(), censoring.row(i).begin());
-      const vector<double>& cens_pred_full = cens_full[leaf_id];
-      copy(cens_pred_full.begin(), cens_pred_full.end(), censoring_full.row(i).begin());
+      if (compute_censoring) {
+        copy(cens[leaf_id].begin(), cens[leaf_id].end(), censoring.row(i).begin());
+        copy(cens_full[leaf_id].begin(), cens_full[leaf_id].end(), censoring_full.row(i).begin());
+      }
     }
-    JFTree["predictions"] = predictions;
-    JFTree["init"] = predictions_init;
-    JFTree["censoring"] = censoring;
-    JFTree["censoring.full"] = censoring_full;
-    JFTree["censoring.times"] = tree->getCensoringTimes();
+
+    List result = List::create(Named("predictions") = predictions);
+    if (compute_initial) {
+      result["predictions.init"] = predictions_init;
+    }
+    if (compute_censoring) {
+      result["censoring"] = censoring;
+      result["censoring.full"] = censoring_full;
+      result["censoring.times"] = tree->getCensoringTimes();
+    }
+    return result;
   }
+  throw runtime_error("Training predictions are only computed on request for survival and multi-state trees");
+}
+
+// training predictions of a tree fitted with save_predictions = FALSE (see treeTrainingPredictions)
+// [[Rcpp::export]]
+List JFCppTreePredictTraining(const List& JFTree, bool compute_initial, bool compute_censoring) {
+  return treeTrainingPredictions(JFTree, compute_initial, compute_censoring);
 }
 
 // function to predict on a new dataset (Regression, Classification and Survival)
@@ -922,6 +1012,7 @@ List JFCppTreePredictCensoring(const List& JFTree, DataFrame df, NumericVector f
   Data new_data = Data(df, response_indices_cpp, feature_indices_cpp, categorical_cpp, unique_cpp);
   
   SurvivalTree* tree = ((XPtr<SurvivalTree>) JFTree["Tree"]).get();
+  tree->computeCensoringKMLazy();     // no-op unless the tree was fitted with save_predictions = FALSE
   size_t num_obs = new_data.getNumberOfObs();
   const vector<size_t>& true_event_time_ids = tree->getTrueEventTimeIDs();
   vector<double> true_event_times = eventTimesAtIDs(tree->getEventTimes(), true_event_time_ids);
@@ -971,6 +1062,9 @@ List JFCppTreePredictMultistate(const List& JFTree, DataFrame df, NumericVector 
 
   // fetch multi-state tree and relevant quantities
   MultistateTree* tree = ((XPtr<MultistateTree>) JFTree["Tree"]).get();
+  if (compute_censoring) {
+    tree->computeCensoringKMLazy();   // no-op unless the tree was fitted with save_predictions = FALSE
+  }
   size_t num_states = tree->getData()->getNumberOfStates();
   size_t num_unique_event_times = tree->getNumberOfUniqueEventTimes();
   size_t num_censoring_times = tree->getCensoringTimes().size();
@@ -1175,6 +1269,7 @@ List JFCppTreeError(const List& JFTree, DataFrame df, NumericVector feature_indi
   }
   if (type == "Survival") {
     SurvivalTree* tree = ((XPtr<SurvivalTree>) JFTree["Tree"]).get();
+    tree->computeCensoringKMLazy();     // no-op unless the tree was fitted with save_predictions = FALSE
     const vector<double>& all_unique_event_times = tree->getEventTimes();
     const vector<size_t>& true_event_time_ids = tree->getTrueEventTimeIDs();
     vector<double> unique_event_times = eventTimesAtIDs(all_unique_event_times, true_event_time_ids);
@@ -1247,6 +1342,7 @@ List JFCppTreeErrorMultistate(const List& JFTree, uint8_t max_response_length, u
   // convert the new data to a suitable C++ Data object
   Data new_data = Data(jump_data, max_response_length, num_states, df_features, feature_indices_cpp, categorical_cpp, unique_cpp);
   ensureObservationProbabilitiesEstimable(*tree->getData(), "Prediction errors");
+  tree->computeCensoringKMLazy();       // no-op unless the tree was fitted with save_predictions = FALSE
   ensureObservationCurvesAvailable(observationCurvesAvailable(*tree), "Prediction errors");
 
   // score on the fitted tree's grids, including any thinning used at fit time
@@ -1257,6 +1353,57 @@ List JFCppTreeErrorMultistate(const List& JFTree, uint8_t max_response_length, u
   vector<vector<double>> error_predictions = tree->computeErrorPredictions(new_data);
   ensureFiniteOccupationProbabilities(error_predictions[0]);
   return multistateErrorList(scoreMultistate(new_data, new_positions, error_predictions, score_weights));
+}
+
+/*
+  training errors of a survival or multi-state tree fitted with save_predictions = FALSE, computed exactly as during eager
+  fitting. The returned fields are those of JFCppTreeError and JFCppTreeErrorMultistate; scores that cannot be computed
+  for left-truncated data without entries at time zero are NA, as in an eagerly fitted tree
+*/
+// [[Rcpp::export]]
+List JFCppTreeErrorTraining(const List& JFTree, NumericVector state_weights) {
+  string type = as<string>(JFTree["tree.type"]);
+  if (type == "Survival") {
+    SurvivalTree* tree = ((XPtr<SurvivalTree>) JFTree["Tree"]).get();
+    const Data& data = *tree->getData();
+    vector<double> times = data.get_y_col(0);
+    vector<double> ind = data.get_y_col(1);
+    vector<double> true_unique_event_times = eventTimesAtIDs(tree->getEventTimes(), tree->getTrueEventTimeIDs());
+    vector<size_t> true_response_event_time_ids = computeResponseEventTimeIDs(true_unique_event_times, times);
+
+    List training = treeTrainingPredictions(JFTree, false, true);
+    training["predictions.km"] = KaplanMeier(as<NumericMatrix>(training["predictions"]));
+    JFCppTreeErrorSurvival(training, times, ind, true_unique_event_times, true_response_event_time_ids,
+                           survivalEntryTimes(data), survivalScoresAvailable(data, *tree));
+    return List::create(
+      Named("C.error") = training["C.error"],
+      Named("IBS.error") = training["ibs"],
+      Named("normalised.IBS.error") = training["ibs.normalised"],
+      Named("IKL.error") = training["ikl"],
+      Named("normalised.IKL.error") = training["ikl.normalised"]
+    );
+  }
+  if (type == "Multi-state") {
+    MultistateTree* tree = ((XPtr<MultistateTree>) JFTree["Tree"]).get();
+    const Data& data = *tree->getData();
+    MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, data.getNumberOfStates());
+    if (observationProbabilitiesEstimable(data)) {
+      tree->computeCensoringKMLazy();
+      if (observationCurvesAvailable(*tree)) {
+        MultistatePositions positions(data, tree->getGrid());
+        return multistateErrorList(scoreMultistate(data, positions, tree->computeErrorPredictions(), score_weights));
+      }
+    }
+    return List::create(
+      Named("IBS.error") = NA_REAL,
+      Named("normalised.IBS.error") = NA_REAL,
+      Named("IKL.error") = NA_REAL,
+      Named("normalised.IKL.error") = NA_REAL,
+      Named("IS.error") = NA_REAL,
+      Named("normalised.IS.error") = NA_REAL
+    );
+  }
+  throw runtime_error("Training errors are only computed on request for survival and multi-state trees");
 }
 
 // growing random forests
