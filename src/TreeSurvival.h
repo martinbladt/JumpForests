@@ -37,7 +37,8 @@ public:
                shared_ptr<vector<size_t>> true_event_time_ids, vector<size_t> subset_indices, bool save_predictions,
                vector<size_t> estimation_indices = {}, shared_ptr<vector<double>> censoring_times = nullptr,
                shared_ptr<vector<size_t>> removal_time_ids = nullptr,
-               shared_ptr<const SurvivalEntryPositions> entry_positions = nullptr);
+               shared_ptr<const SurvivalEntryPositions> entry_positions = nullptr,
+               bool store_members = false);
 
   const vector<double>& getEventTimes() const {
     return *unique_event_times;
@@ -74,6 +75,14 @@ public:
   void computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index);
   void computeCensoringKMLazy();
   void prepareSurvivalProbabilities();
+  /*
+    component aggregation: a forest tree keeps its leaf memberships (see Tree) instead of leaf curves. The leaf
+    cumulative hazards and censoring curves, which the tree-by-tree variable importance needs, are computed from the
+    memberships on request; they equal those an estimator-aggregation tree computes while growing
+  */
+  void computeLeafEstimatorsLazy();
+  // frees the leaf curves computed by computeLeafEstimatorsLazy (component aggregation only)
+  void releaseLeafEstimators();
 private:
   // quantities of interest to survival trees
   shared_ptr<vector<double>> unique_event_times;
@@ -90,6 +99,7 @@ private:
   vector<vector<double>> KM_censoring_full; // the Kaplan-Meier estimate at the censoring_times for the censoring distribution
   vector<size_t> censoring_indices;         // estimation sample retained when censoring estimators are computed lazily
   bool censoring_km_ready = false;          // the leaf censoring curves exist (computed while growing or lazily)
+  bool leaf_estimators_ready = false;       // component aggregation: the leaf curves have been computed
   /*
     left truncation only: the positions of the data on the grids (shared by a forest), needed while growing and until
     the leaf curves exist, and the observation-probability curves of the nearest ancestors with entries at time zero
@@ -128,6 +138,7 @@ private:
   void makeLeaf(size_t node_index);                               // helper function for making a node a leaf
   bool createSplit(size_t node_index) override;                   // returns true if leaf, computes best split
   void computeChf(size_t node_index);                             // computes the cumulative hazard in a terminal node
+  void leafChf(vector<double>& chf, double& chf_outcome) const;   // the cumulative hazard of the current death and at-risk counts
   void computeCensoringKM(size_t node_index);                     // computes the KM estimator for the censoring distribution in a terminal node
   // the leaf censoring curve of the estimation sample indices: the Kaplan-Meier estimator of the censoring distribution,
   // or with left truncation the observation-probability curve (with the nearest-ancestor fallback)
@@ -164,7 +175,15 @@ private:
     vector<size_t>().swap(num_entered);
     vector<size_t>().swap(num_entered_right);
     vector<size_t>().swap(feature_indices);
-    removal_time_ids.reset();
+    if (store_members) {
+      // lay out the leaf memberships; the grids and positions (shared with the forest) are kept for the leaf curves
+      const Data* training_data = data.get();
+      finaliseMembers([training_data](uint32_t observation) {
+        return training_data->getSurvivalEntryTime(observation) == 0;
+      });
+    } else {
+      removal_time_ids.reset();
+    }
     // the positions and fallback curves are kept until the leaf curves exist (see computeCensoringKMLazy)
     if (save_predictions) {
       censoring_km_ready = true;

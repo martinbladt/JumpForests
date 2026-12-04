@@ -83,7 +83,9 @@ For left-truncated data, the weights are inverse probabilities of being
 observed, as described in the section on left truncation in \code{\link[=jfforest]{jfforest()}};
 without truncation they are the usual inverse censoring probability
 weights. The leaf estimates of the probability of being under observation
-are averaged over the (OOB) trees in which they are available. OOB errors
+are averaged over the (OOB) trees in which they are available (with
+\code{aggregation = "component"}, the probability is estimated from the
+weighted (OOB) sample instead). OOB errors
 leave out observations whose OOB trees have no initial distribution, as
 they leave out observations without OOB trees. Evaluation paths may enter
 after time zero and are scored from their entry time on. They are weighted

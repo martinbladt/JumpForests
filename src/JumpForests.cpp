@@ -201,12 +201,7 @@ void ensureObservationProbabilitiesEstimable(const Data& data, const string& wha
   truncation, a tree whose estimation sample (the holdout sample of an honest tree) has no entry at time zero has none
 */
 bool observationCurvesAvailable(const MultistateTree& tree) {
-  for (const vector<double>& curve : tree.getKMCensoringFull()) {
-    if (!curve.empty()) {
-      return !std::isnan(curve[0]);
-    }
-  }
-  return false;
+  return tree.observationCurvesAvailable();
 }
 
 bool observationCurvesAvailable(const MultistateForest& forest) {
@@ -216,6 +211,41 @@ bool observationCurvesAvailable(const MultistateForest& forest) {
     }
   }
   return false;
+}
+
+/*
+  component aggregation: the leaf curves used by the tree-by-tree variable importance (and the diagnostics) exist only
+  while they are needed. An instance releases them, and the importance caches, when it goes out of scope (nothing for
+  estimator aggregation and the other forest types)
+*/
+class ComponentLeafEstimatorRelease {
+public:
+  explicit ComponentLeafEstimatorRelease(const List& JFForest) {
+    const string type = as<string>(JFForest["tree.type"]);
+    if (type == "Survival") {
+      survival_forest = ((XPtr<SurvivalForest>) JFForest["Forest"]).get();
+    } else if (type == "Multi-state") {
+      multistate_forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+    }
+  }
+  ~ComponentLeafEstimatorRelease() {
+    if (survival_forest != nullptr) {
+      survival_forest->releaseLeafEstimators();
+    }
+    if (multistate_forest != nullptr) {
+      multistate_forest->releaseLeafEstimators();
+    }
+  }
+  ComponentLeafEstimatorRelease(const ComponentLeafEstimatorRelease&) = delete;
+  ComponentLeafEstimatorRelease& operator=(const ComponentLeafEstimatorRelease&) = delete;
+private:
+  SurvivalForest* survival_forest = nullptr;
+  MultistateForest* multistate_forest = nullptr;
+};
+
+// the aggregation stored in the list of a fitted survival or multi-state forest
+string forestAggregation(bool component_aggregation) {
+  return component_aggregation ? "component" : "estimator";
 }
 
 void ensureObservationCurvesAvailable(bool available, const string& what) {
@@ -292,15 +322,18 @@ struct MultistateScores {
 /*
   scores the observations of data, whose positions on the grids of the fitted model are given. error_predictions holds
   their occupation probabilities and observation-probability curves on the full censoring grid (see
-  computeErrorPredictions), so H(T-) can fall on a pure censoring or entry time absent from the event grid. The same
-  computation serves the training (OOB) errors and the errors on new data of trees and forests
+  computeErrorPredictions), so H(T-) can fall on a pure censoring or entry time absent from the event grid; with
+  compressed, the curves are in the compressed form of a component-aggregated forest. The same computation serves the
+  training (OOB) errors and the errors on new data of trees and forests
 */
 MultistateScores scoreMultistate(const Data& data, const MultistatePositions& positions,
-                                 const vector<vector<double>>& error_predictions, const MultistateScoreWeights& weights) {
+                                 const vector<vector<double>>& error_predictions, const MultistateScoreWeights& weights,
+                                 bool compressed = false) {
   const vector<double>& unique_event_times = positions.grid->event_times;
 
   // the inverse probability of observation weights and whether each observation is observed in each state at each time
-  vector<double> IPCW_weights = computeIPCWMultistate(data, positions, error_predictions[1]);
+  vector<double> IPCW_weights = compressed ? computeIPCWMultistateCompressed(data, positions, error_predictions[1]) :
+    computeIPCWMultistate(data, positions, error_predictions[1]);
   vector<bool> states_ind = computeStateIndicatorsMultistate(data, positions);
 
   MultistateScores scores;
@@ -1414,7 +1447,7 @@ List JFCppForest(unsigned int tree_type, DataFrame df, unsigned int mtry, unsign
     unsigned int ntrees, bool honest, bool swr, double sample_rate, bool double_bootstrap, NumericVector response_indices, NumericVector feature_indices, 
     LogicalVector categorical, NumericVector unique, unsigned int seed, unsigned int nworkers,
     bool save_predictions, size_t num_event_times = 0,
-    NumericVector splitrule_par = NumericVector()) {
+    NumericVector splitrule_par = NumericVector(), bool component_aggregation = false) {
 
   // convert the input to C++ vectors
   vector<size_t> response_indices_cpp = as<vector<size_t>>(response_indices);
@@ -1426,6 +1459,9 @@ List JFCppForest(unsigned int tree_type, DataFrame df, unsigned int mtry, unsign
   if (tree_type != 1 && splitrule_par.size() != 0) {
     throw runtime_error(
       "splitrule_par is only valid for negativebinomial, tweedie or huber regression models");
+  }
+  if (component_aggregation && tree_type != 3) {
+    throw runtime_error("aggregation = \"component\" is only available for survival and multi-state forests");
   }
 
   // make the data into a C++ class and save it via a shared pointer
@@ -1535,7 +1571,7 @@ List JFCppForest(unsigned int tree_type, DataFrame df, unsigned int mtry, unsign
 
     // create and grow the survival forest
     SurvivalForest* forest = new SurvivalForest(std::move(unique_event_times), std::move(response_event_time_ids),
-      std::move(true_event_time_ids), std::move(censoring_times), save_predictions);
+      std::move(true_event_time_ids), std::move(censoring_times), save_predictions, component_aggregation);
     forest->initialise(data, mtry, min_node_size, max_depth, nsplits, splitrule_cpp, ntrees, honest, swr, sample_rate, double_bootstrap, seed, nworkers);
     forest->grow();
 
@@ -1545,6 +1581,7 @@ List JFCppForest(unsigned int tree_type, DataFrame df, unsigned int mtry, unsign
     result["num.deaths"] = vector_sum(ind);
     result["tree.type"] = "Survival";
     result["num.trees"] = ntrees;
+    result["aggregation"] = forestAggregation(component_aggregation);
     result["unique.event.times"] = unique_event_times_R;
     result["left.truncation"] = data->isLeftTruncated();
     result["num.zero.entries"] = static_cast<double>(data->getNumberOfZeroEntries());
@@ -1576,7 +1613,8 @@ List JFCppForest(unsigned int tree_type, DataFrame df, unsigned int mtry, unsign
 List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame df_features, unsigned int mtry, unsigned int min_node_size, double max_depth,
   unsigned int nsplits, CharacterVector splitrule, unsigned int ntrees, bool honest, bool swr, double sample_rate, bool double_bootstrap, NumericVector feature_indices,
   LogicalVector categorical, NumericVector unique, unsigned int seed, unsigned int nworkers, bool save_predictions, NumericVector state_weights,
-  size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b, NumericVector initial_distribution) {
+  size_t num_event_times, NumericVector fh_weights_a, NumericVector fh_weights_b, NumericVector initial_distribution,
+  bool component_aggregation) {
   
   // convert the input to C++ vectors
   vector<size_t> feature_indices_cpp = as<vector<size_t>>(feature_indices);
@@ -1622,7 +1660,8 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
 
   // create and grow the multi-state forest (owned by a smart pointer until it is handed to R)
   unique_ptr<MultistateForest> forest_owner = make_unique<MultistateForest>(
-    positions, data->getNumberOfStates(), save_predictions, fh_weights.a, fh_weights.b, supplied_initial);
+    positions, data->getNumberOfStates(), save_predictions, fh_weights.a, fh_weights.b, supplied_initial,
+    component_aggregation);
   forest_owner->initialise(data, mtry, min_node_size, max_depth, nsplits, splitrule_cpp, ntrees, honest, swr, sample_rate, double_bootstrap, seed, nworkers);
   forest_owner->grow();
   MultistateForest* forest = forest_owner.get();
@@ -1639,6 +1678,7 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
   result["tree.type"] = "Multi-state";
   result["num.states"] = num_states;
   result["num.trees"] = ntrees;
+  result["aggregation"] = forestAggregation(component_aggregation);
   result["unique.event.times"] = unique_event_times_R;
   XPtr<MultistateForest> multistate_forest(forest_owner.release(), true);
   result["Forest"] = multistate_forest;           // add the forest as a pointer, only to be used for prediction
@@ -1650,7 +1690,8 @@ List JFCppForestMultistate(List jump_data, uint8_t max_response_length, uint8_t 
     // OOB errors are unavailable for left-truncated data without entries at time zero
     if (observationProbabilitiesEstimable(*data) && observationCurvesAvailable(*forest)) {
       MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, num_states);
-      saveMultistateScores(result, scoreMultistate(*data, *positions, forest->computeErrorPredictions(), score_weights),
+      saveMultistateScores(result, scoreMultistate(*data, *positions, forest->computeErrorPredictions(), score_weights,
+                                                   forest->isComponent()),
                            grid->event_times.size());
     } else {
       saveUnavailableMultistateScores(result);
@@ -1722,7 +1763,7 @@ void JFCppForestPredict(List& JFForest, bool compute_censoring, bool compute_ini
     SurvivalForest* forest = ((XPtr<SurvivalForest>) JFForest["Forest"]).get();
 
     // if censoring predictions are not saved during fitting, we need to compute these in each node across all trees
-    if (compute_censoring && !forest->predictionsSaved()) {
+    if (compute_censoring && !forest->predictionsSaved() && !forest->isComponent()) {
       cout << "Predictions are not saved, populating leaves with censoring KM estimators" << endl;
       forest->computePredictionsCensoring();
     }
@@ -2215,7 +2256,7 @@ List JFCppForestErrorMultistateExternal(List& JFForest, NumericVector state_weig
 
   MultistateScoreWeights score_weights = multistateScoreWeights(state_weights, forest->getData()->getNumberOfStates());
   MultistateScores scores = scoreMultistate(*forest->getData(), forest->getPositions(), forest->computeErrorPredictions(),
-                                            score_weights);
+                                            score_weights, forest->isComponent());
   saveMultistateScores(JFForest, scores, forest->getEventTimes().size());
   return multistateErrorList(scores);
 }
@@ -2369,12 +2410,13 @@ List JFCppForestErrorMultistate(const List& JFForest, uint8_t max_response_lengt
   */
   vector<vector<double>> error_predictions = forest->computeErrorPredictions(new_data);
   ensureFiniteOccupationProbabilities(error_predictions[0]);
-  return multistateErrorList(scoreMultistate(new_data, new_positions, error_predictions, score_weights));
+  return multistateErrorList(scoreMultistate(new_data, new_positions, error_predictions, score_weights,
+                                             forest->isComponent()));
 }
 
 // computes VIMP for a specific feature after the forest is grown
-// [[Rcpp::export]]
-double JFCppForestVIMPFeature(const List& JFForest, CharacterVector feature_name, int feature_seed, CharacterVector method, CharacterVector loss) {
+static double forestVIMPFeature(const List& JFForest, CharacterVector feature_name, int feature_seed, CharacterVector method,
+                                CharacterVector loss) {
   string type = as<string>(JFForest["tree.type"]);
   string method_cpp = as<string>(method);
   string loss_cpp = as<string>(loss);
@@ -2484,9 +2526,20 @@ double JFCppForestVIMPFeature(const List& JFForest, CharacterVector feature_name
   throw runtime_error("Type of forest not recognised");
 }
 
+/*
+  the importance is computed tree by tree from the leaf curves, which a component-aggregated forest computes from its leaf
+  memberships for the call and releases afterwards
+*/
+// [[Rcpp::export]]
+double JFCppForestVIMPFeature(const List& JFForest, CharacterVector feature_name, int feature_seed, CharacterVector method, CharacterVector loss) {
+  ComponentLeafEstimatorRelease release(JFForest);
+  return forestVIMPFeature(JFForest, feature_name, feature_seed, method, loss);
+}
+
 // computes and returns VIMP values for every variable (set seed for reproducibility)
 // [[Rcpp::export]]
 List JFCppForestVIMP(const List& JFForest, int seed, CharacterVector method, CharacterVector loss) {
+  ComponentLeafEstimatorRelease release(JFForest);
   mt19937 random_number_generator(seed);
   Forest* forest = ((XPtr<Forest>) JFForest["Forest"]).get();
   size_t num_features = forest->getData()->getNumberOfFeatures();
@@ -2498,7 +2551,7 @@ List JFCppForestVIMP(const List& JFForest, int seed, CharacterVector method, Cha
   List VIMP;
   for (size_t i = 0; i < num_features; ++i) {
     int feature_seed = compute_feature_seed(random_number_generator);
-    VIMP[feature_names[i]] = JFCppForestVIMPFeature(JFForest, feature_names[i], feature_seed, method, loss);
+    VIMP[feature_names[i]] = forestVIMPFeature(JFForest, feature_names[i], feature_seed, method, loss);
   }
   
   return VIMP;
@@ -2586,6 +2639,8 @@ List testObservationProbabilityCurve(List jump_data, uint8_t max_response_length
 // [[Rcpp::export]]
 List testForestObservationCurves(const List& JFForest) {
   MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+  ComponentLeafEstimatorRelease release(JFForest);
+  forest->prepareLeafEstimators();
   if (!forest->predictionsSaved()) {
     forest->computePredictionsCensoring();
   }
@@ -2642,6 +2697,7 @@ List testForestObservationCurves(const List& JFForest) {
 List testForestVIMPTrees(const List& JFForest, CharacterVector feature_name, int feature_seed, CharacterVector method,
                          CharacterVector loss) {
   MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+  ComponentLeafEstimatorRelease release(JFForest);
   const size_t num_states = forest->getData()->getNumberOfStates();
   const size_t feature = forest->getData()->getFeatureID(as<string>(feature_name));
   string loss_cpp = as<string>(loss);
@@ -2660,6 +2716,7 @@ List testForestVIMPTrees(const List& JFForest, CharacterVector feature_name, int
 // [[Rcpp::export]]
 NumericVector testForestVIMPBaseline(const List& JFForest, CharacterVector loss) {
   MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+  ComponentLeafEstimatorRelease release(JFForest);
   const size_t num_states = forest->getData()->getNumberOfStates();
   string loss_cpp = as<string>(loss);
   vector<double> state_weights(num_states, loss_cpp == "kl" ? 1.0 : 1.0 / static_cast<double>(num_states));
@@ -2688,6 +2745,9 @@ List JFCppForestLeafVarianceMultistate(
     stop("Leaf NA variance currently requires non-honest sampling without replacement");
   XPtr<MultistateForest> forest(JFForest["Forest"]);
   if (!forest.get()) stop("Forest pointer is unavailable; refit the forest");
+  // a component-aggregated forest computes its leaf estimators for the call
+  ComponentLeafEstimatorRelease release(JFForest);
+  forest->prepareLeafEstimators();
   Data new_data(df, vector<size_t>(), as<vector<size_t>>(feature_indices),
                 as<vector<bool>>(categorical), as<vector<size_t>>(unique));
   const auto& trees = forest->getTrees();
@@ -2757,3 +2817,161 @@ List JFCppForestLeafVarianceMultistate(
   return List::create(Named("A")=A, Named("mean_leaf_Q")=mean_Q,
                       Named("leaf_ids")=leaf_ids, Named("leaf_sizes")=leaf_sizes);
 }
+
+// component aggregation: forest weights and leaf memberships
+//--------------------------------------------------------------------------------------
+
+namespace {
+// the survival or multi-state forest of a fitted forest list, which must keep its leaf memberships
+Forest* componentForest(const List& JFForest, const string& what) {
+  const string type = as<string>(JFForest["tree.type"]);
+  Forest* forest = nullptr;
+  if (type == "Survival") {
+    forest = ((XPtr<SurvivalForest>) JFForest["Forest"]).get();
+  } else if (type == "Multi-state") {
+    forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+  } else {
+    throw runtime_error(what + " are only available for survival and multi-state forests");
+  }
+  if (forest == nullptr) {
+    throw runtime_error("The forest is unavailable; refit the forest");
+  }
+  if (!forest->isComponent()) {
+    throw runtime_error(what + " need a forest fitted with aggregation = \"component\", whose trees keep their leaf "
+                        "memberships");
+  }
+  return forest;
+}
+
+/*
+  the forest weights of num_queries observations as triplets (query, training observation, weight), one-based and sorted
+  by query and training observation; leaf_id(tree, query) routes a query through a tree. With oob, only the trees in
+  which the (training) query is OOB are used
+*/
+template <typename LeafID>
+List forestWeightTriplets(Forest& forest, size_t num_queries, bool oob, LeafID leaf_id) {
+  const vector<unique_ptr<Tree>>& trees = forest.getTrees();
+  const vector<vector<bool>>& oob_indices = forest.getOOBIndices();
+  const size_t num_trees = trees.size();
+  ComponentWeights weights;
+  weights.prepare(forest.getData()->getNumberOfObs());
+  vector<pair<const Tree*, size_t>> nodes;
+  nodes.reserve(num_trees);
+  vector<int> rows;
+  vector<int> observations;
+  vector<double> values;
+  vector<uint32_t> sorted;
+  for (size_t i = 0; i < num_queries; ++i) {
+    if (i % 1000 == 0) {
+      checkUserInterrupt();
+    }
+    nodes.clear();
+    for (size_t j = 0; j < num_trees; ++j) {
+      if (!oob || oob_indices[j][i]) {
+        nodes.emplace_back(trees[j].get(), leaf_id(*trees[j], i));
+      }
+    }
+    collectComponentWeights(nodes, weights);
+    sorted.assign(weights.touched.begin(), weights.touched.end());
+    sort(sorted.begin(), sorted.end());
+    for (uint32_t observation : sorted) {
+      rows.push_back(static_cast<int>(i + 1));
+      observations.push_back(static_cast<int>(observation + 1));
+      values.push_back(static_cast<double>(weights.units[observation]) / static_cast<double>(weights.total));
+    }
+  }
+  return List::create(Named("row") = rows, Named("observation") = observations, Named("weight") = values);
+}
+}
+
+/*
+  the forest weights of the training observations (OOB or of all trees) of a component-aggregated survival or multi-state
+  forest, as triplets (see forestWeightTriplets)
+*/
+// [[Rcpp::export]]
+List JFCppForestWeightsTraining(const List& JFForest, bool oob) {
+  Forest* forest = componentForest(JFForest, "Forest weights");
+  const size_t num_obs = forest->getData()->getNumberOfObs();
+  return forestWeightTriplets(*forest, num_obs, oob, [](Tree& tree, size_t i) {
+    return tree.predictionLeafID(i);
+  });
+}
+
+// the forest weights of new observations (all trees) of a component-aggregated forest
+// [[Rcpp::export]]
+List JFCppForestWeights(const List& JFForest, DataFrame df, NumericVector feature_indices, LogicalVector categorical,
+                        NumericVector unique) {
+  Forest* forest = componentForest(JFForest, "Forest weights");
+  Data new_data(df, vector<size_t>(), as<vector<size_t>>(feature_indices), as<vector<bool>>(categorical),
+                as<vector<size_t>>(unique));
+  return forestWeightTriplets(*forest, new_data.getNumberOfObs(), false, [&new_data](Tree& tree, size_t i) {
+    return tree.predictionLeafID(new_data, i);
+  });
+}
+
+/*
+  tests only: the leaf memberships of every tree of a component-aggregated forest. For each tree, members holds the
+  one-based training observations of its estimation sample in depth-first leaf order (with bootstrap multiplicities), and
+  the estimation sample of node k (zero-based, as in getTreeTable) is members[begin[k] + 1, ..., end[k]] in R;
+  zero.entry.node[k] is the zero-based nearest node at or above k with an entry at time zero (-1 if none), and oob
+  tells which training observations are out of bag
+*/
+// [[Rcpp::export]]
+List testForestMembers(const List& JFForest) {
+  Forest* forest = componentForest(JFForest, "Leaf memberships");
+  const vector<unique_ptr<Tree>>& trees = forest->getTrees();
+  const vector<vector<bool>>& oob_indices = forest->getOOBIndices();
+  List result(trees.size());
+  for (size_t j = 0; j < trees.size(); ++j) {
+    const Tree& tree = *trees[j];
+    const size_t num_nodes = tree.getNumberOfNodes();
+    const vector<uint32_t>& members = tree.getMembers();
+    IntegerVector members_R(members.size());
+    for (size_t k = 0; k < members.size(); ++k) {
+      members_R[k] = static_cast<int>(members[k] + 1);
+    }
+    IntegerVector begin(num_nodes);
+    IntegerVector end(num_nodes);
+    IntegerVector zero_entry_node(num_nodes);
+    IntegerVector left_daughters(num_nodes);
+    for (size_t node = 0; node < num_nodes; ++node) {
+      begin[node] = static_cast<int>(tree.memberBegin(node));
+      end[node] = static_cast<int>(tree.memberEnd(node));
+      const uint32_t ancestor = tree.zeroEntryNode(node);
+      zero_entry_node[node] = ancestor == Tree::noNode() ? -1 : static_cast<int>(ancestor);
+      left_daughters[node] = static_cast<int>(tree.getLeftDaughters()[node]);
+    }
+    LogicalVector oob(oob_indices[j].size());
+    for (size_t i = 0; i < oob_indices[j].size(); ++i) {
+      oob[i] = oob_indices[j][i];
+    }
+    result[j] = List::create(Named("members") = members_R, Named("begin") = begin, Named("end") = end,
+                             Named("zero.entry.node") = zero_entry_node, Named("left.daughters") = left_daughters,
+                             Named("oob") = oob);
+  }
+  return result;
+}
+
+// tests only: the zero-based leaf of every training observation in every tree of a forest (observations by trees)
+// [[Rcpp::export]]
+IntegerMatrix testForestLeafIDs(const List& JFForest) {
+  const string type = as<string>(JFForest["tree.type"]);
+  Forest* forest = nullptr;
+  if (type == "Survival") {
+    forest = ((XPtr<SurvivalForest>) JFForest["Forest"]).get();
+  } else if (type == "Multi-state") {
+    forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
+  } else {
+    throw runtime_error("Leaf IDs are only available for survival and multi-state forests");
+  }
+  const vector<unique_ptr<Tree>>& trees = forest->getTrees();
+  const size_t num_obs = forest->getData()->getNumberOfObs();
+  IntegerMatrix result(num_obs, trees.size());
+  for (size_t j = 0; j < trees.size(); ++j) {
+    for (size_t i = 0; i < num_obs; ++i) {
+      result(i, j) = static_cast<int>(trees[j]->predictionLeafID(i));
+    }
+  }
+  return result;
+}
+

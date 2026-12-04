@@ -37,12 +37,12 @@ JFCppTreeErrorTraining <- function(JFTree, state_weights) {
     .Call(`_JumpForests_JFCppTreeErrorTraining`, JFTree, state_weights)
 }
 
-JFCppForest <- function(tree_type, df, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, response_indices, feature_indices, categorical, unique, seed, nworkers, save_predictions, num_event_times = 0L, splitrule_par = numeric()) {
-    .Call(`_JumpForests_JFCppForest`, tree_type, df, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, response_indices, feature_indices, categorical, unique, seed, nworkers, save_predictions, num_event_times, splitrule_par)
+JFCppForest <- function(tree_type, df, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, response_indices, feature_indices, categorical, unique, seed, nworkers, save_predictions, num_event_times = 0L, splitrule_par = numeric(), component_aggregation = FALSE) {
+    .Call(`_JumpForests_JFCppForest`, tree_type, df, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, response_indices, feature_indices, categorical, unique, seed, nworkers, save_predictions, num_event_times, splitrule_par, component_aggregation)
 }
 
-JFCppForestMultistate <- function(jump_data, max_response_length, num_states, df_features, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, feature_indices, categorical, unique, seed, nworkers, save_predictions, state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution) {
-    .Call(`_JumpForests_JFCppForestMultistate`, jump_data, max_response_length, num_states, df_features, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, feature_indices, categorical, unique, seed, nworkers, save_predictions, state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution)
+JFCppForestMultistate <- function(jump_data, max_response_length, num_states, df_features, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, feature_indices, categorical, unique, seed, nworkers, save_predictions, state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution, component_aggregation) {
+    .Call(`_JumpForests_JFCppForestMultistate`, jump_data, max_response_length, num_states, df_features, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, feature_indices, categorical, unique, seed, nworkers, save_predictions, state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution, component_aggregation)
 }
 
 JFCppForestPredictTraining <- function(JFForest, compute_initial = TRUE, compute_censoring = TRUE) {
@@ -119,5 +119,21 @@ getNodeSize <- function(JFTree, x) {
 
 JFCppForestLeafVarianceMultistate <- function(JFForest, df, feature_indices, categorical, unique, event_ids, transitions) {
     .Call(`_JumpForests_JFCppForestLeafVarianceMultistate`, JFForest, df, feature_indices, categorical, unique, event_ids, transitions)
+}
+
+JFCppForestWeightsTraining <- function(JFForest, oob) {
+    .Call(`_JumpForests_JFCppForestWeightsTraining`, JFForest, oob)
+}
+
+JFCppForestWeights <- function(JFForest, df, feature_indices, categorical, unique) {
+    .Call(`_JumpForests_JFCppForestWeights`, JFForest, df, feature_indices, categorical, unique)
+}
+
+testForestMembers <- function(JFForest) {
+    .Call(`_JumpForests_testForestMembers`, JFForest)
+}
+
+testForestLeafIDs <- function(JFForest) {
+    .Call(`_JumpForests_testForestLeafIDs`, JFForest)
 }
 

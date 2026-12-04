@@ -26,7 +26,8 @@ jfforest(
   fh_weights_a = NULL,
   fh_weights_b = NULL,
   splitrule_par = NULL,
-  initial_distribution = NULL
+  initial_distribution = NULL,
+  aggregation = "estimator"
 )
 }
 \arguments{
@@ -158,6 +159,12 @@ the estimated initial distribution (for example \code{c(1, 0, 0)} when every
 individual starts in state 1 for a three-state model), also without left
 truncation. \code{NULL} (the default) estimates the initial distribution from
 the observations entering at time zero.}
+
+\item{aggregation}{How a survival or multi-state forest combines its trees;
+see the section on aggregation. \code{"estimator"} (the default) averages the
+leaf estimators of the trees, and \code{"component"} averages their components
+through forest weights. Only \code{"estimator"} is valid for regression and
+classification.}
 }
 \value{
 A fitted forest object as a list with class \code{jf_forest}. Use
@@ -172,13 +179,62 @@ one row per observation and one column per time in \code{unique.event.times}.
 For left-truncated survival and multi-state data, it instead averages the
 leaf estimates of the probability of being under observation (see the
 section on left truncation) over the trees in which they are available.
-OOB estimates require OOB trees for the observation. With
-\code{save_predictions = FALSE}, survival and multi-state
-prediction and error fields are initially \code{NULL}.
+With \code{aggregation = "component"}, these are instead the estimates of the
+weighted OOB sample (see the section on aggregation). OOB estimates
+require OOB trees for the observation. With \code{save_predictions = FALSE},
+survival and multi-state prediction and error fields are initially
+\code{NULL}. Survival and multi-state forests report their \code{aggregation}.
 }
 \description{
 Fits a random forest for regression, classification, survival, or multi-state data.
 }
+\section{Aggregation}{
+
+With \code{aggregation = "estimator"}, the prediction for an observation \code{x} is
+the average over the trees of the estimators in the leaves containing \code{x}:
+the Nelson--Aalen estimators (cumulative hazards for survival), the initial
+distributions and the censoring curves (probabilities of being under
+observation with left truncation). Each tree stores these curves for all
+its leaves.
+
+With \code{aggregation = "component"}, the trees store which training
+observations make up each leaf instead, and the forest combines the counts
+behind the leaf estimators. Training observation \code{i} gets the forest weight
+\deqn{w_i(x) = \frac{1}{B} \sum_{b=1}^{B} \frac{c_{ib}(x)}{|L_b(x)|},}{w_i(x) = (1 / B) sum_b c_ib(x) / |L_b(x)|,}
+where \eqn{L_b(x)}{L_b(x)} is the leaf of \code{x} in tree \code{b},
+\eqn{c_{ib}(x)}{c_ib(x)} the number of times \code{i} belongs to the estimation
+sample of that leaf (its holdout sample for honest trees, with bootstrap
+multiplicities) and \eqn{|L_b(x)|}{|L_b(x)|} the size of that sample, so the
+weights sum to one (a leaf of an honest survival tree may have an empty
+estimation sample, and such trees are left out of \code{B}, whereas
+\code{aggregation = "estimator"} averages in the zero cumulative hazard of the
+empty leaf). The forest estimators are the leaf estimators of the
+weighted sample: the Nelson--Aalen increments
+\eqn{\sum_i w_i dN_{ijk}(t) / \sum_i w_i Y_{ij}(t)}{sum_i w_i dN_ijk(t) / sum_i w_i Y_ij(t)}
+for the transitions from state \code{j} to \code{k} (or the deaths of survival data),
+with \eqn{N_{ijk}}{N_ijk} counting transitions and \eqn{Y_{ij}}{Y_ij}
+indicating being at risk in state \code{j}; the initial distribution, the
+weighted share of the observations entering at time zero in each state;
+and the weighted censoring curve or probability of being under
+observation, computed as in the leaves. A leaf weights its observations
+equally, so a forest of one tree predicts the same under both
+aggregations, and with left truncation a weighted sample without
+observations entering at time zero uses the nearest ancestors of the leaves
+with such observations, as a leaf does. Out-of-bag predictions and errors
+use the weights of the out-of-bag trees, and the weights are available
+through \code{\link[=jfforest.weights]{jfforest.weights()}}.
+
+The trees are grown in the same way, and a seed gives the same trees under
+both aggregations. Component aggregation needs much less memory for
+forests with many leaves and a long time grid: each tree stores its
+estimation sample once (one integer per observation and copy), instead of
+curves of \code{length(unique.event.times)} values (times \code{num_states^2} for
+multi-state models) in every leaf, while predictions take more work, as
+the weighted estimators are computed for every predicted observation.
+Variable importance is computed tree by tree from the leaf estimators,
+and is therefore the same under both aggregations (see \code{\link[=jfforest.vimp]{jfforest.vimp()}}).
+}
+
 \section{Left truncation}{
 
 Multi-state observations may enter after time zero (delayed entry). An
@@ -200,7 +256,9 @@ supplied. The fitted object reports \code{left.truncation}, \code{num.zero.entri
 \code{init.available}, \code{initial.distribution} and \code{init.leaf.sources}, the number
 of leaves whose initial distribution is estimated, inherited from an ancestor,
 supplied or unavailable (summed over trees for forests). Forest predictions
-average the initial distributions of the trees whose leaves have one.
+average the initial distributions of the trees whose leaves have one (with
+\code{aggregation = "estimator"}; see the section on aggregation for
+\code{aggregation = "component"}).
 
 Prediction errors and variable importance weight each observation by the
 inverse of its estimated probability of being observed. An observation is

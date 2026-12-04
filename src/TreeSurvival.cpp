@@ -7,6 +7,7 @@ Functions for survival trees
 #include "TreeSurvival.h"
 
 #include <unordered_map>
+#include <map>
 
 // constructor for SurvivalTree
 //--------------------------------------------------------------------------------------
@@ -15,9 +16,13 @@ Functions for survival trees
 SurvivalTree::SurvivalTree(shared_ptr<vector<double>> unique_event_times, shared_ptr<vector<size_t>> response_event_time_ids, shared_ptr<vector<size_t>> true_event_time_ids,
                            vector<size_t> subset_indices, bool save_predictions, vector<size_t> estimation_indices,
                            shared_ptr<vector<double>> censoring_times, shared_ptr<vector<size_t>> removal_time_ids,
-                           shared_ptr<const SurvivalEntryPositions> entry_positions) :
+                           shared_ptr<const SurvivalEntryPositions> entry_positions, bool store_members) :
     unique_event_times {unique_event_times}, true_event_time_ids {true_event_time_ids}, response_event_time_ids {response_event_time_ids},
     removal_time_ids {removal_time_ids}, save_predictions {save_predictions}, entry_positions {std::move(entry_positions)} {
+        if (store_members && save_predictions) {
+            throw runtime_error("Internal error: leaf memberships are only kept by trees without saved leaf curves");
+        }
+        this->store_members = store_members;
         this->node_sizes.push_back(subset_indices.size());
         this->node_obs.push_back(std::move(subset_indices));
         this->holdout_node_obs.push_back(std::move(estimation_indices));
@@ -432,6 +437,20 @@ void SurvivalTree::bestSplitCategorical(size_t node_index, size_t feature, doubl
 }
 
 void SurvivalTree::makeLeaf(size_t node_index) {
+    // component aggregation keeps the estimation sample of the leaf instead of its curves (forest trees route every row)
+    if (store_members) {
+        recordLeafMembers(node_index, honest ? holdout_node_obs[node_index] : node_obs[node_index]);
+        chf.push_back(vector<double>());
+        chf_outcomes.push_back(0);
+        feature_IDs.push_back(0);
+        thresholds.push_back({});
+        vector<size_t>().swap(node_obs[node_index]);
+        if (honest) {
+            vector<size_t>().swap(holdout_node_obs[node_index]);
+        }
+        return;
+    }
+
     // compute the chf
     computeChf(node_index);
 
@@ -468,8 +487,9 @@ bool SurvivalTree::createSplit(size_t node_index) {
         reserveTreeMemory(node_obs[node_index].size());
         prepareSurvivalData();
 
-        // retain the correct estimation sample if censoring estimators are requested later
-        if (!save_predictions) {
+        // retain the correct estimation sample if censoring estimators are requested later (a tree keeping its leaf
+        // memberships computes them from those instead)
+        if (!save_predictions && !store_members) {
             censoring_indices = honest ? holdout_node_obs[node_index] : node_obs[node_index];
         }
 
@@ -492,7 +512,9 @@ bool SurvivalTree::createSplit(size_t node_index) {
 
     // if no split is possible, make the node a leaf
     if (current_node_obs.size() < 2 * min_node_size || depths[node_index] >= max_depth) {
-        if (!honest) {
+        if (store_members) {
+            // no leaf curves are computed while growing
+        } else if (!honest) {
             computeSurvivalQuantities(current_node_obs, num_deaths, num_at_risk);               // for dishonest trees, use the growing indices
         } else {
             computeSurvivalQuantities(holdout_node_obs[node_index], num_deaths, num_at_risk);   // for honest trees, use the holdout set for computing the CHF
@@ -529,7 +551,7 @@ bool SurvivalTree::createSplit(size_t node_index) {
 
     // if no best split is found, make the node a leaf
     if (best_split_val < 0) {
-        if (honest) {
+        if (honest && !store_members) {
             computeSurvivalQuantities(holdout_node_obs[node_index], num_deaths, num_at_risk);   // for honest trees, use the holdout set for computing the CHF
         }
         // otherwise, use parent survival info already computed earlier
@@ -575,7 +597,7 @@ bool SurvivalTree::createSplit(size_t node_index) {
       sample. A daughter without them (and therefore every node below it) uses the curve of the nearest ancestor with
       such entries, which is this node if its own estimation sample has some. The curve is only computed when needed
     */
-    if (delayed_entry) {
+    if (delayed_entry && !store_members) {
         const vector<size_t>& parent_estimation = honest ? holdout_node_obs[node_index] : current_node_obs;
         const bool left_has_zero_entries = hasZeroEntry(honest ? holdout_left_indices : best_left_indices);
         const bool right_has_zero_entries = hasZeroEntry(honest ? holdout_right_indices : best_right_indices);
@@ -625,8 +647,17 @@ bool SurvivalTree::createSplit(size_t node_index) {
 
 // computes the cumulative hazard estimate in node node_index
 void SurvivalTree::computeChf(size_t node_index) {
-    vector<double>chf = vector<double>(num_unique_event_times, 0);
+    vector<double> chf;
     double chf_outcome = 0;
+    leafChf(chf, chf_outcome);
+    chf_outcomes.push_back(chf_outcome);
+    this->chf.push_back(std::move(chf));
+}
+
+// the cumulative hazard of the death and at-risk counts in num_deaths and num_at_risk, and its sum over the grid
+void SurvivalTree::leafChf(vector<double>& chf, double& chf_outcome) const {
+    chf.assign(num_unique_event_times, 0);
+    chf_outcome = 0;
     if (num_at_risk[0] != 0) {
         chf[0] = double(num_deaths[0])/double(num_at_risk[0]);
     }
@@ -640,8 +671,6 @@ void SurvivalTree::computeChf(size_t node_index) {
         }
         chf_outcome += chf[i];
     }
-    chf_outcomes.push_back(chf_outcome);
-    this->chf.push_back(std::move(chf));
 }
 
 void SurvivalTree::prepareSurvivalProbabilities() {
@@ -704,6 +733,10 @@ void SurvivalTree::computeCensoringKMExternal(const vector<size_t>& indices, siz
 }
 
 bool SurvivalTree::censoringCurvesAvailable() const {
+    if (store_members) {
+        // some estimation observation enters at time zero exactly when the root (the whole estimation sample) has one
+        return !zero_entry_nodes.empty() && zero_entry_nodes[0] != noNode();
+    }
     for (const vector<double>& curve : KM_censoring_full) {
         if (!curve.empty()) {
             return !std::isnan(curve[0]);
@@ -714,6 +747,11 @@ bool SurvivalTree::censoringCurvesAvailable() const {
 
 // computes censoring estimators after fitting from the same estimation sample used by eager fitting
 void SurvivalTree::computeCensoringKMLazy() {
+    if (store_members) {
+        // a tree keeping its leaf memberships computes all its leaf curves from those
+        computeLeafEstimatorsLazy();
+        return;
+    }
     // the estimation sample is released below, so the curves can only be computed once
     if (censoring_km_ready) {
         return;
@@ -736,6 +774,87 @@ void SurvivalTree::computeCensoringKMLazy() {
     entry_positions.reset();
     vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
     censoring_km_ready = true;
+}
+
+/*
+  component aggregation: the leaf cumulative hazards and censoring curves from the leaf memberships. The counts of a leaf's
+  estimation sample do not depend on the order of its observations, so the estimators equal those computed while growing.
+  With left truncation, a leaf without entries at time zero in its estimation sample uses the curve of its nearest ancestor
+  with such entries, whose estimation sample is the range of that node, exactly as while growing
+*/
+void SurvivalTree::computeLeafEstimatorsLazy() {
+    if (!store_members || leaf_estimators_ready) {
+        return;
+    }
+    if (removal_time_ids == nullptr || (delayed_entry && entry_positions == nullptr)) {
+        throw runtime_error("Internal error: the leaf memberships have lost their training data");
+    }
+    chf.assign(num_nodes, vector<double>());
+    chf_outcomes.assign(num_nodes, 0);
+    KM_censoring.assign(num_nodes, vector<double>());
+    KM_censoring_full.assign(num_nodes, vector<double>());
+    vector<vector<double>>().swap(survival_probabilities);
+
+    map<uint32_t, shared_ptr<const vector<double>>> ancestor_curves;
+    vector<size_t> indices;
+    for (size_t node = 0; node < num_nodes; ++node) {
+        if (left_daughters[node] != 0) {
+            continue;
+        }
+        indices.assign(members.begin() + member_begin[node], members.begin() + member_end[node]);
+        computeSurvivalQuantities(indices, num_deaths, num_at_risk);
+        leafChf(chf[node], chf_outcomes[node]);
+
+        vector<double> curve;
+        if (!delayed_entry) {
+            curve = computeCensoringKMFromEndpoints(data->get_y_col_ptr(0), data->get_y_col_ptr(1), *censoring_times, indices);
+        } else {
+            bool has_zero_entries = false;
+            curve = observationProbabilityCurve(num_censoring_times, indices, entry_positions->censoring_entry_ids,
+                                                entry_positions->censoring_endpoint_ids, entry_positions->censoring_states,
+                                                has_zero_entries);
+            if (!has_zero_entries) {
+                const uint32_t ancestor = zero_entry_nodes[node];
+                if (ancestor == noNode()) {
+                    curve.assign(num_censoring_times, numeric_limits<double>::quiet_NaN());
+                } else {
+                    shared_ptr<const vector<double>>& cached = ancestor_curves[ancestor];
+                    if (cached == nullptr) {
+                        vector<size_t> ancestor_indices(members.begin() + member_begin[ancestor],
+                                                        members.begin() + member_end[ancestor]);
+                        bool ancestor_has_zero_entries = false;
+                        cached = make_shared<const vector<double>>(observationProbabilityCurve(
+                            num_censoring_times, ancestor_indices, entry_positions->censoring_entry_ids,
+                            entry_positions->censoring_endpoint_ids, entry_positions->censoring_states,
+                            ancestor_has_zero_entries));
+                    }
+                    curve = *cached;
+                }
+            }
+        }
+        KM_censoring[node] = selectCensoringAtTimes(curve, *censoring_times, *unique_event_times, 1);
+        KM_censoring_full[node] = std::move(curve);
+    }
+
+    vector<size_t>().swap(num_deaths);
+    vector<size_t>().swap(num_at_risk);
+    vector<size_t>().swap(num_removed);
+    vector<size_t>().swap(num_entered);
+    leaf_estimators_ready = true;
+    censoring_km_ready = true;
+}
+
+void SurvivalTree::releaseLeafEstimators() {
+    if (!store_members) {
+        return;
+    }
+    vector<vector<double>>(num_nodes).swap(chf);
+    vector<double>(num_nodes, 0).swap(chf_outcomes);
+    vector<vector<double>>().swap(KM_censoring);
+    vector<vector<double>>().swap(KM_censoring_full);
+    vector<vector<double>>().swap(survival_probabilities);
+    leaf_estimators_ready = false;
+    censoring_km_ready = false;
 }
 
 // splitting rules for survival trees

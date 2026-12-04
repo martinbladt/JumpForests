@@ -27,6 +27,20 @@ void Tree::setRNG(mt19937 rng) {
     random_number_generator = rng;
 }
 
+void Tree::recordLeafMembers(size_t node_index, const vector<size_t>& estimation_obs) {
+    if (data->getNumberOfObs() > static_cast<size_t>(noNode())) {
+        throw runtime_error("Component aggregation supports at most 2^32 - 1 training observations");
+    }
+    if (leaf_member_lists.size() <= node_index) {
+        leaf_member_lists.resize(node_index + 1);
+    }
+    vector<uint32_t>& leaf = leaf_member_lists[node_index];
+    leaf.reserve(estimation_obs.size());
+    for (size_t observation : estimation_obs) {
+        leaf.push_back(static_cast<uint32_t>(observation));
+    }
+}
+
 size_t Tree::predictionLeafID(const vector<double>& x) {
     size_t current_node = 0;
     const vector<bool>& categorical = data->getCategorical();

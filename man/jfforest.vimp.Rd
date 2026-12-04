@@ -82,7 +82,14 @@ The forest must have OOB observations; sampling without replacement at
 \code{sample_rate = 1} leaves none. Survival concordance also needs comparable
 survival pairs, and probability scores need observed event times.
 Required leaf estimates are computed when needed, so fitting with
-\code{save_predictions = FALSE} does not prevent VIMP calculation.
+\code{save_predictions = FALSE} does not prevent VIMP calculation. Importance
+is computed tree by tree, so it does not depend on the aggregation of the
+forest: with the same seeds, a forest fitted with
+\code{aggregation = "component"} gives the same importance as one fitted with
+\code{aggregation = "estimator"}. Such a forest computes the leaf estimates of
+all its trees from its leaf memberships for the call, which temporarily
+needs the memory of an estimator-aggregated forest, and frees them
+afterwards.
 For an all-feature call, separate seeds are generated for each feature;
 a single-feature call with the same seed need not give the identical value.
 }

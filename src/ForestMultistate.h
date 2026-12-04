@@ -10,7 +10,8 @@ public:
   MultistateForest(shared_ptr<const MultistatePositions> positions, uint8_t num_states, bool save_predictions,
                    shared_ptr<const vector<double>> fh_weights_a = nullptr,
                    shared_ptr<const vector<double>> fh_weights_b = nullptr,
-                   shared_ptr<const vector<double>> supplied_initial_distribution = nullptr);
+                   shared_ptr<const vector<double>> supplied_initial_distribution = nullptr,
+                   bool component_aggregation = false);
 
   // grows a multi-state forest with multi-threading
   void grow();
@@ -38,7 +39,20 @@ public:
   // for computing predictions after the forest is grown
   vector<vector<double>> computePredictions(bool compute_initial, bool compute_censoring);
   vector<vector<double>> computePredictions(const Data& new_data, bool compute_initial, bool compute_censoring);
+  /*
+    the occupation probabilities and observation-probability curves used by the errors (OOB for the training data). The
+    curves are on the full censoring grid (one row of num_censoring_times values per observation), except for component
+    aggregation, which gives the compressed curves of computeIPCWMultistateCompressed (one row of num_event_times + 1
+    values per observation)
+  */
   vector<vector<double>> computeErrorPredictions(const Data& new_data = Data());
+  /*
+    component aggregation: the leaf curves needed by the tree-by-tree variable importance (and diagnostics) are computed
+    from the leaf memberships on request and released afterwards, which returns the forest to its compact form (both do
+    nothing for estimator aggregation)
+  */
+  void prepareLeafEstimators();
+  void releaseLeafEstimators();
   // VIMP functions
   double computeVIMPPermute(size_t feature, int feature_seed, const string& error_type,
                             const vector<double>& state_weights);
@@ -58,6 +72,32 @@ public:
   }
   
 private:
+  // workspace for the component-aggregated estimators of one observation (one per thread)
+  struct ComponentWorkspace {
+    vector<pair<const Tree*, size_t>> nodes;           // the (OOB) trees and the leaves of the observation
+    vector<pair<const Tree*, size_t>> ancestor_nodes;  // the nearest nodes with entries at time zero (fallbacks)
+    ComponentWeights weights;
+    ComponentWeights ancestor_weights;
+    vector<int64_t> jumps;
+    vector<int64_t> at_risk;
+    vector<int64_t> censored;
+    vector<int64_t> entered;
+    vector<int64_t> current_at_risk;
+    vector<WeightedCurveRecord> curve_records;
+    StepCurve curve;
+  };
+  void prepareComponentWorkspace(ComponentWorkspace& workspace) const;
+  // the weighted Nelson--Aalen estimator of the weights (num_event_times * dim values)
+  void componentNelsonAalen(const ComponentWeights& weights, ComponentWorkspace& workspace, double* result) const;
+  // the weighted initial distribution, with the nearest-ancestor fallback; false (and NaN) if unavailable
+  bool componentInitialDistribution(ComponentWorkspace& workspace, double* result) const;
+  // the weighted observation-probability curve on the censoring grid, with the nearest-ancestor fallback (NaN if none)
+  void componentObservationCurve(ComponentWorkspace& workspace) const;
+  // collects the weights of the ancestors of workspace.nodes with entries at time zero; false if there are none
+  bool collectAncestorWeights(ComponentWorkspace& workspace) const;
+  vector<vector<double>> computeComponentPredictions(const Data* new_data, bool compute_initial, bool compute_censoring);
+  vector<vector<double>> computeComponentErrorPredictions(const Data& new_data);
+
   void clearVIMPCache();
   double aggregateTreeVIMP(const vector<double>& tree_vimp, const vector<unsigned char>& tree_valid) const;
   void prepareVIMPCache();
@@ -75,6 +115,7 @@ private:
   shared_ptr<const vector<double>> fh_weights_a; // source-state-specific Fleming--Harrington a-exponents
   shared_ptr<const vector<double>> fh_weights_b; // source-state-specific Fleming--Harrington b-exponents
   shared_ptr<const vector<double>> supplied_initial_distribution; // known initial distribution used in every leaf, if supplied
+  shared_ptr<const MultistateResponseData> response_data;       // component aggregation: the compact training responses
 
   // lazily populated, response- and tree-level quantities shared by every
   // feature-specific VIMP computation

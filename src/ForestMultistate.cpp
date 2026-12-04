@@ -59,7 +59,8 @@ MultistateForest::MultistateForest(shared_ptr<const MultistatePositions> positio
                                    bool save_predictions,
                                    shared_ptr<const vector<double>> fh_weights_a,
                                    shared_ptr<const vector<double>> fh_weights_b,
-                                   shared_ptr<const vector<double>> supplied_initial_distribution) :
+                                   shared_ptr<const vector<double>> supplied_initial_distribution,
+                                   bool component_aggregation) :
     save_predictions {save_predictions}, positions {std::move(positions)},
     num_states {num_states}, dim {static_cast<size_t>(num_states) * num_states},
     fh_weights_a {std::move(fh_weights_a)}, fh_weights_b {std::move(fh_weights_b)},
@@ -68,6 +69,7 @@ MultistateForest::MultistateForest(shared_ptr<const MultistatePositions> positio
         throw runtime_error("A multi-state forest needs the positions of its training data on the time grids");
     }
     num_unique_event_times = this->positions->grid->event_times.size();
+    this->component_aggregation = component_aggregation;
 }
 
 // functions for growing multi-state forests
@@ -116,8 +118,14 @@ void MultistateForest::grow() {
     trees.resize(ntrees);
     oob_indices.resize(ntrees);
 
-    // the compact response representation is only needed while growing, and all trees share one instance
+    /*
+      the compact response representation is only needed while growing, and all trees share one instance. Component
+      aggregation keeps it, as it computes the forest-weighted estimators from the training responses
+    */
     shared_ptr<const MultistateResponseData> response_data = prepareMultistateResponseData(*data, *positions, num_states);
+    this->response_data = component_aggregation ? response_data : nullptr;
+    // trees keeping leaf memberships never compute leaf curves while growing
+    const bool tree_save_predictions = save_predictions && !component_aggregation;
 
     size_t n_threads = this->nworkers;
     Rcout << "Growing forest using " << n_threads << " threads" << endl;
@@ -138,8 +146,8 @@ void MultistateForest::grow() {
             bootstrap_indices = sampleIndices(global_indices, subsample_size, swr, local_rng);
             oob_indices[i] = computeOOBIndices(bootstrap_indices, n);
             tree = make_unique<MultistateTree>(
-                positions, std::move(bootstrap_indices), num_states, save_predictions, vector<size_t>(),
-                response_data, fh_weights_a, fh_weights_b, supplied_initial_distribution);
+                positions, std::move(bootstrap_indices), num_states, tree_save_predictions, vector<size_t>(),
+                response_data, fh_weights_a, fh_weights_b, supplied_initial_distribution, component_aggregation);
         } 
         // for honest trees, we differ between double and single bootstrap
         else {
@@ -152,8 +160,8 @@ void MultistateForest::grow() {
                 vector<size_t> holdout = sampleIndices(partition.second, holdout_size, swr, local_rng);
                 oob_indices[i] = computeOOBIndicesDouble(grow, holdout, n);
                 tree = make_unique<MultistateTree>(
-                    positions, std::move(grow), num_states, save_predictions, std::move(holdout),
-                    response_data, fh_weights_a, fh_weights_b, supplied_initial_distribution);
+                    positions, std::move(grow), num_states, tree_save_predictions, std::move(holdout),
+                    response_data, fh_weights_a, fh_weights_b, supplied_initial_distribution, component_aggregation);
 
             } else {
                 // if no double bootstrap, bootstrap the whole dataset and then split
@@ -161,9 +169,9 @@ void MultistateForest::grow() {
                 pair<vector<size_t>, vector<size_t>> partition = partitionHonesty(bootstrap_indices, local_rng);
                 oob_indices[i] = computeOOBIndices(bootstrap_indices, n);
                 tree = make_unique<MultistateTree>(
-                    positions, std::move(partition.first), num_states, save_predictions,
+                    positions, std::move(partition.first), num_states, tree_save_predictions,
                     std::move(partition.second), response_data, fh_weights_a, fh_weights_b,
-                    supplied_initial_distribution);
+                    supplied_initial_distribution, component_aggregation);
             }
         }
 
@@ -200,6 +208,9 @@ are added to the result vector.
 */
 
 vector<vector<double>> MultistateForest::computePredictions(bool compute_initial, bool compute_censoring) {
+    if (component_aggregation) {
+        return computeComponentPredictions(nullptr, compute_initial, compute_censoring);
+    }
     const size_t num_obs = data->getNumberOfObs();
     const size_t prediction_size = num_unique_event_times * dim;
 
@@ -357,6 +368,9 @@ are added to the result vector.
 */
 
 vector<vector<double>> MultistateForest::computePredictions(const Data& new_data, bool compute_initial, bool compute_censoring) {
+    if (component_aggregation) {
+        return computeComponentPredictions(&new_data, compute_initial, compute_censoring);
+    }
     const size_t num_obs = new_data.getNumberOfObs();
     const size_t prediction_size = num_unique_event_times * dim;
     
@@ -466,7 +480,8 @@ vector<vector<double>> MultistateForest::computePredictions(const Data& new_data
 
 // Populate leaf-level censoring estimators when they were not saved during fitting.
 void MultistateForest::computePredictionsCensoring() {
-    if (save_predictions) {
+    // component aggregation computes the observation-probability curves from the forest weights, not from leaf curves
+    if (save_predictions || component_aggregation) {
         return;
     }
     clearVIMPCache();
@@ -494,6 +509,9 @@ void MultistateForest::computePredictionsCensoring() {
   probabilities, and reuse the large T*S*S workspace for the next observation.
 */
 vector<vector<double>> MultistateForest::computeErrorPredictions(const Data& new_data) {
+    if (component_aggregation) {
+        return computeComponentErrorPredictions(new_data);
+    }
     if (!save_predictions) {
         computePredictionsCensoring();
     }
@@ -941,7 +959,9 @@ void MultistateForest::prepareVIMPComputation(size_t feature, const string& erro
     if (num_unique_event_times <= 1) {
         throw runtime_error("Cannot compute multi-state VIMP without observed event times");
     }
-    if (!save_predictions) {
+    if (component_aggregation) {
+        prepareLeafEstimators();
+    } else if (!save_predictions) {
         computePredictionsCensoring();
     }
     prepareVIMPCache();
@@ -1193,4 +1213,476 @@ double MultistateForest::aggregateTreeVIMP(const vector<double>& tree_vimp, cons
         throw runtime_error("Cannot compute VIMP without OOB observations");
     }
     return total_vimp / static_cast<double>(valid_trees);
+}
+
+// component aggregation
+//--------------------------------------------------------------------------------------
+
+/*
+  Component aggregation averages the components of the leaf estimators rather than the estimators: with the forest
+  weights w_i of an observation (see ComponentWeights), the Nelson--Aalen increments are
+
+      dA_jk(t) = sum_i w_i dN_ijk(t) / sum_i w_i Y_ij(t),
+
+  the initial distribution is the weighted share of the observations entering at time zero in each state, and the
+  probability of being under observation is the product-limit construction of observationProbabilityCurve for the
+  weighted sample. These are the leaf estimators of a single tree (where the weights are equal within the leaf), and
+  the forest computes them from the leaf memberships at prediction time. All counts are integers (the weights in
+  units), computed with the same operations as the leaf estimators, so a forest of one tree reproduces its leaf
+  estimators exactly. A weighted sample without entries at time zero uses the nearest ancestors of the leaves with
+  such entries, weighted in the same way, as a leaf uses its nearest ancestor.
+*/
+
+void MultistateForest::prepareComponentWorkspace(ComponentWorkspace& workspace) const {
+    const size_t num_obs = data->getNumberOfObs();
+    workspace.nodes.reserve(ntrees);
+    workspace.ancestor_nodes.reserve(ntrees);
+    workspace.weights.prepare(num_obs);
+    workspace.ancestor_weights.prepare(num_obs);
+    workspace.jumps.assign(num_unique_event_times * dim, 0);
+    workspace.at_risk.assign(num_unique_event_times * num_states, 0);
+    workspace.censored.assign(num_unique_event_times * num_states, 0);
+    workspace.entered.assign(num_unique_event_times * num_states, 0);
+    workspace.current_at_risk.assign(num_states, 0);
+}
+
+// mirrors computeMultistateQuantities (addObservationToQuantities and materialiseAtRisk) and leafNA of the trees
+void MultistateForest::componentNelsonAalen(const ComponentWeights& weights, ComponentWorkspace& workspace,
+                                            double* result) const {
+    const MultistateResponseData& response = *response_data;
+    const size_t risk_size = num_unique_event_times * num_states;
+    const bool delayed_entry = response.has_delayed_entry;
+    vector<int64_t>& jumps = workspace.jumps;
+    vector<int64_t>& at_risk = workspace.at_risk;
+    vector<int64_t>& censored = workspace.censored;
+    vector<int64_t>& entered = workspace.entered;
+    fill(jumps.begin(), jumps.end(), 0);
+    fill(at_risk.begin(), at_risk.end(), 0);
+    fill(censored.begin(), censored.end(), 0);
+    if (delayed_entry) {
+        fill(entered.begin(), entered.end(), 0);
+    }
+
+    for (uint32_t observation : weights.touched) {
+        const int64_t weight = weights.units[observation];
+        const size_t entry_id = response.entry_risk_ids[observation];
+        if (entry_id < num_states) {
+            at_risk[entry_id] += weight;
+        } else if (delayed_entry && entry_id < risk_size) {
+            entered[entry_id] += weight;
+        }
+        const size_t censoring_id = response.censoring_risk_ids[observation];
+        if (censoring_id < risk_size) {
+            censored[censoring_id] += weight;
+        }
+        for (size_t j = response.transition_offsets[observation]; j < response.transition_offsets[observation + 1]; ++j) {
+            jumps[response.transition_ids[j]] += weight;
+        }
+    }
+
+    // the weighted numbers at risk, as in materialiseAtRisk
+    vector<int64_t>& current = workspace.current_at_risk;
+    copy(at_risk.begin(), at_risk.begin() + num_states, current.begin());
+    for (size_t t = 1; t < num_unique_event_times; ++t) {
+        const size_t previous_jump_index = (t - 1) * dim;
+        for (const MultistateValidJumpInfo& jump : response.valid_jumps) {
+            const int64_t count = jumps[previous_jump_index + jump.matrix_index];
+            if (count != 0) {
+                current[jump.from_state] -= count;
+                current[jump.to_state] += count;
+            }
+        }
+        const size_t risk_index = t * num_states;
+        if (delayed_entry) {
+            for (size_t state = 0; state < num_states; ++state) {
+                current[state] += entered[risk_index + state];
+            }
+        }
+        for (size_t state = 0; state < num_states; ++state) {
+            current[state] -= censored[risk_index + state];
+            at_risk[risk_index + state] = current[state];
+        }
+    }
+
+    // the weighted Nelson--Aalen estimator, as in leafNA
+    fill(result, result + num_unique_event_times * dim, 0.0);
+    for (size_t t = 1; t < num_unique_event_times; ++t) {
+        const size_t matrix_index = t * dim;
+        copy(result + matrix_index - dim, result + matrix_index, result + matrix_index);
+        for (const MultistateValidJumpInfo& jump : response.valid_jumps) {
+            const int64_t count = jumps[matrix_index + jump.matrix_index];
+            const int64_t number_at_risk = at_risk[t * num_states + jump.from_state];
+            if (count != 0 && number_at_risk != 0) {
+                const double increment = static_cast<double>(count) / static_cast<double>(number_at_risk);
+                result[matrix_index + jump.matrix_index] += increment;
+                result[matrix_index + jump.from_state * num_states + jump.from_state] -= increment;
+            }
+        }
+    }
+}
+
+bool MultistateForest::collectAncestorWeights(ComponentWorkspace& workspace) const {
+    workspace.ancestor_nodes.clear();
+    for (const pair<const Tree*, size_t>& item : workspace.nodes) {
+        const uint32_t ancestor = item.first->zeroEntryNode(item.second);
+        if (ancestor != Tree::noNode()) {
+            workspace.ancestor_nodes.emplace_back(item.first, ancestor);
+        }
+    }
+    if (workspace.ancestor_nodes.empty()) {
+        workspace.ancestor_weights.clear();
+        return false;
+    }
+    collectComponentWeights(workspace.ancestor_nodes, workspace.ancestor_weights);
+    return true;
+}
+
+// mirrors computeInitialDist of the trees (and zeroEntryDistribution for the ancestor fallback)
+bool MultistateForest::componentInitialDistribution(ComponentWorkspace& workspace, double* result) const {
+    if (supplied_initial_distribution != nullptr) {
+        copy(supplied_initial_distribution->begin(), supplied_initial_distribution->end(), result);
+        return true;
+    }
+    const vector<size_t>& entry_risk_ids = response_data->entry_risk_ids;
+    vector<int64_t>& counts = workspace.current_at_risk;
+    fill(counts.begin(), counts.end(), 0);
+    int64_t num_zero_entries = 0;
+    for (uint32_t observation : workspace.weights.touched) {
+        const size_t entry_id = entry_risk_ids[observation];
+        if (entry_id < num_states) {
+            counts[entry_id] += workspace.weights.units[observation];
+            num_zero_entries += workspace.weights.units[observation];
+        }
+    }
+    if (num_zero_entries > 0) {
+        const double inverse_num_obs = 1.0 / static_cast<double>(num_zero_entries);
+        for (size_t state = 0; state < num_states; ++state) {
+            result[state] = static_cast<double>(counts[state]) * inverse_num_obs;
+        }
+        return true;
+    }
+
+    // no weighted entry at time zero: the nearest ancestors with such entries, or unavailable (NaN) without any
+    if (!collectAncestorWeights(workspace)) {
+        fill(result, result + num_states, numeric_limits<double>::quiet_NaN());
+        return false;
+    }
+    fill(counts.begin(), counts.end(), 0);
+    num_zero_entries = 0;
+    for (uint32_t observation : workspace.ancestor_weights.touched) {
+        const size_t entry_id = entry_risk_ids[observation];
+        if (entry_id < num_states) {
+            counts[entry_id] += workspace.ancestor_weights.units[observation];
+            num_zero_entries += workspace.ancestor_weights.units[observation];
+        }
+    }
+    for (size_t state = 0; state < num_states; ++state) {
+        result[state] = static_cast<double>(counts[state]) / static_cast<double>(num_zero_entries);
+    }
+    return true;
+}
+
+// mirrors the leaf curves of the trees (computeCensoringKMExternal and computeLeafEstimatorsLazy)
+void MultistateForest::componentObservationCurve(ComponentWorkspace& workspace) const {
+    const size_t num_censoring_times = positions->grid->censoring_times.size();
+    const vector<uint8_t>& censoring_states = data->getCensoringStates();
+    bool has_zero_entries = false;
+    weightedObservationProbabilityCurve(num_censoring_times, workspace.weights.touched, workspace.weights.units,
+                                        workspace.weights.total, positions->censoring_entry_ids,
+                                        positions->censoring_endpoint_ids, censoring_states, has_zero_entries,
+                                        workspace.curve, workspace.curve_records);
+    if (!data->isLeftTruncated() || has_zero_entries) {
+        return;
+    }
+    if (!collectAncestorWeights(workspace)) {
+        workspace.curve.reset(numeric_limits<double>::quiet_NaN());
+        return;
+    }
+    weightedObservationProbabilityCurve(num_censoring_times, workspace.ancestor_weights.touched,
+                                        workspace.ancestor_weights.units, workspace.ancestor_weights.total,
+                                        positions->censoring_entry_ids, positions->censoring_endpoint_ids,
+                                        censoring_states, has_zero_entries, workspace.curve, workspace.curve_records);
+}
+
+/*
+  The component-aggregated predictions, with the layouts of computePredictions: for the training data (new_data is
+  nullptr) the Nelson--Aalen estimators of all trees and of the OOB trees, the initial distributions of all trees and of
+  the OOB trees if compute_initial, and the OOB observation probabilities at the event times if compute_censoring; for
+  new data, those of all trees. As for estimator aggregation, the OOB estimates of an observation without OOB trees are
+  zero, and an unavailable initial distribution or observation probability is NaN
+*/
+vector<vector<double>> MultistateForest::computeComponentPredictions(const Data* new_data, bool compute_initial,
+                                                                     bool compute_censoring) {
+    const bool training = new_data == nullptr;
+    const size_t num_obs = training ? data->getNumberOfObs() : new_data->getNumberOfObs();
+    const size_t prediction_size = num_unique_event_times * dim;
+    const size_t num_censoring_times = positions->grid->censoring_times.size();
+    const vector<size_t>& event_censoring_time_ids = positions->grid->event_censoring_time_ids;
+
+    vector<double> predictions(num_obs * prediction_size, 0);
+    vector<double> oob_predictions(training ? num_obs * prediction_size : 0, 0);
+    vector<double> predictions_init;
+    vector<double> oob_predictions_init;
+    vector<double> censoring;
+    if (compute_initial) {
+        predictions_init.assign(num_obs * num_states, 0);
+        if (training) {
+            oob_predictions_init.assign(num_obs * num_states, 0);
+        }
+    }
+    if (compute_censoring) {
+        censoring.assign(num_obs * num_unique_event_times, 0);
+    }
+
+    // allocate the workspaces before entering OpenMP, never more of them than observations
+    const size_t num_workers = max(static_cast<size_t>(1), min(static_cast<size_t>(this->nworkers), num_obs));
+    vector<ComponentWorkspace> workspaces(num_workers);
+    for (ComponentWorkspace& workspace : workspaces) {
+        prepareComponentWorkspace(workspace);
+    }
+    vector<vector<size_t>> leaf_workspaces(num_workers, vector<size_t>(ntrees, 0));
+    vector<string> worker_errors(num_workers);
+
+    #pragma omp parallel num_threads(num_workers)
+    {
+        const size_t worker_id = static_cast<size_t>(omp_get_thread_num());
+        ComponentWorkspace& workspace = workspaces[worker_id];
+        vector<size_t>& leaf_ids = leaf_workspaces[worker_id];
+
+        #pragma omp for schedule(dynamic, 16)
+        for (size_t i = 0; i < num_obs; ++i) {
+          if (!worker_errors[worker_id].empty()) {
+              continue;
+          }
+          try {
+            for (size_t j = 0; j < ntrees; ++j) {
+                leaf_ids[j] = training ? trees[j]->predictionLeafID(i) : trees[j]->predictionLeafID(*new_data, i);
+            }
+
+            // the estimators of all trees
+            workspace.nodes.clear();
+            for (size_t j = 0; j < ntrees; ++j) {
+                workspace.nodes.emplace_back(trees[j].get(), leaf_ids[j]);
+            }
+            collectComponentWeights(workspace.nodes, workspace.weights);
+            componentNelsonAalen(workspace.weights, workspace, predictions.data() + i * prediction_size);
+            if (compute_initial) {
+                componentInitialDistribution(workspace, predictions_init.data() + i * num_states);
+            }
+            if (training) {
+                // the OOB estimators
+                workspace.nodes.clear();
+                for (size_t j = 0; j < ntrees; ++j) {
+                    if (oob_indices[j][i]) {
+                        workspace.nodes.emplace_back(trees[j].get(), leaf_ids[j]);
+                    }
+                }
+                if (workspace.nodes.empty()) {
+                    continue;
+                }
+                collectComponentWeights(workspace.nodes, workspace.weights);
+                componentNelsonAalen(workspace.weights, workspace, oob_predictions.data() + i * prediction_size);
+                if (compute_initial) {
+                    componentInitialDistribution(workspace, oob_predictions_init.data() + i * num_states);
+                }
+            }
+            if (compute_censoring) {
+                componentObservationCurve(workspace);
+                double* row = censoring.data() + i * num_unique_event_times;
+                for (size_t t = 0; t < num_unique_event_times; ++t) {
+                    const size_t source_id = event_censoring_time_ids[t];
+                    row[t] = source_id < num_censoring_times ? workspace.curve.at(source_id) : 1.0;
+                }
+            }
+          } catch (const std::exception& error) {
+            worker_errors[worker_id] = error.what();
+          }
+        }
+    }
+    for (const string& error : worker_errors) {
+        if (!error.empty()) {
+            throw runtime_error(error);
+        }
+    }
+
+    vector<vector<double>> result;
+    result.reserve(2 + 2 * static_cast<size_t>(compute_initial) + static_cast<size_t>(compute_censoring));
+    result.push_back(std::move(predictions));
+    if (training) {
+        result.push_back(std::move(oob_predictions));
+    }
+    if (compute_initial) {
+        result.push_back(std::move(predictions_init));
+        if (training) {
+            result.push_back(std::move(oob_predictions_init));
+        }
+    }
+    if (compute_censoring) {
+        result.push_back(std::move(censoring));
+    }
+    return result;
+}
+
+/*
+  The component-aggregated occupation probabilities and observation probabilities used by the errors (see
+  computeErrorPredictions). The observation-probability curve of an observation is returned in the compressed form of
+  computeIPCWMultistateCompressed: its values at the event times and its left limit at the observation's endpoint, which
+  are all the weights need. As for estimator aggregation, the training (OOB) errors leave out an observation without OOB
+  trees or without an initial distribution (with an all-zero occupation row), and an observation of new data without an
+  initial distribution gets NaN occupation probabilities
+*/
+vector<vector<double>> MultistateForest::computeComponentErrorPredictions(const Data& new_data) {
+    const bool new_data_provided = new_data.getNumberOfObs() != 0;
+    const Data& score_data = new_data_provided ? new_data : *data;
+    const size_t num_obs = score_data.getNumberOfObs();
+    unique_ptr<MultistatePositions> new_positions;
+    if (new_data_provided) {
+        new_positions = make_unique<MultistatePositions>(new_data, positions->grid);
+    }
+    const MultistatePositions& score_positions = new_data_provided ? *new_positions : *positions;
+
+    const size_t prediction_size = num_unique_event_times * dim;
+    const size_t occupation_size = num_unique_event_times * num_states;
+    const size_t row_size = num_unique_event_times + 1;
+    const size_t num_censoring_times = positions->grid->censoring_times.size();
+    const vector<size_t>& event_censoring_time_ids = positions->grid->event_censoring_time_ids;
+    const vector<double>& times = score_data.getTimes();
+    const vector<size_t>& last_observed_times = score_data.getLastObservedTimes();
+    vector<double> occupation(num_obs * occupation_size, 0);
+    vector<double> compressed(num_obs * row_size, 0);
+
+    const size_t num_workers = max(static_cast<size_t>(1), min(static_cast<size_t>(this->nworkers), num_obs));
+    vector<ComponentWorkspace> workspaces(num_workers);
+    for (ComponentWorkspace& workspace : workspaces) {
+        prepareComponentWorkspace(workspace);
+    }
+    vector<vector<size_t>> leaf_workspaces(num_workers, vector<size_t>(ntrees, 0));
+    vector<vector<double>> na_workspaces(num_workers, vector<double>(prediction_size, 0));
+    vector<vector<double>> initial_workspaces(num_workers, vector<double>(num_states, 0));
+    vector<vector<double>> previous_workspaces(num_workers, vector<double>(num_states, 0));
+    vector<vector<double>> current_workspaces(num_workers, vector<double>(num_states, 0));
+    vector<string> worker_errors(num_workers);
+
+    #pragma omp parallel num_threads(num_workers)
+    {
+        const size_t worker_id = static_cast<size_t>(omp_get_thread_num());
+        ComponentWorkspace& workspace = workspaces[worker_id];
+        vector<size_t>& leaf_ids = leaf_workspaces[worker_id];
+        vector<double>& na = na_workspaces[worker_id];
+        vector<double>& initial = initial_workspaces[worker_id];
+        vector<double>& previous = previous_workspaces[worker_id];
+        vector<double>& current = current_workspaces[worker_id];
+
+        #pragma omp for schedule(dynamic, 16)
+        for (size_t i = 0; i < num_obs; ++i) {
+          if (!worker_errors[worker_id].empty()) {
+              continue;
+          }
+          try {
+            double* row = compressed.data() + i * row_size;
+            const size_t left_limit_id = score_positions.endpointLeftLimitID(i, times[last_observed_times[i]]);
+
+            workspace.nodes.clear();
+            for (size_t j = 0; j < ntrees; ++j) {
+                // training errors are OOB errors; errors on new data use every tree
+                if (!new_data_provided && !oob_indices[j][i]) {
+                    continue;
+                }
+                const size_t leaf_id = new_data_provided ? trees[j]->predictionLeafID(new_data, i) :
+                    trees[j]->predictionLeafID(i);
+                workspace.nodes.emplace_back(trees[j].get(), leaf_id);
+            }
+            bool scored = !workspace.nodes.empty();
+            if (scored) {
+                collectComponentWeights(workspace.nodes, workspace.weights);
+                const bool initial_available = componentInitialDistribution(workspace, initial.data());
+                scored = new_data_provided || initial_available;
+            }
+            if (!scored) {
+                // the compressed curve of an all-zero full-grid curve, as an unscored observation has with estimators
+                for (size_t t = 0; t < num_unique_event_times; ++t) {
+                    row[t] = event_censoring_time_ids[t] < num_censoring_times ? 0.0 : 1.0;
+                }
+                row[num_unique_event_times] = left_limit_id < num_censoring_times ? 0.0 : 1.0;
+                continue;
+            }
+
+            // occupation probabilities: the initial distribution times the product integral of the estimator
+            componentNelsonAalen(workspace.weights, workspace, na.data());
+            const size_t occupation_offset = i * occupation_size;
+            copy(initial.begin(), initial.end(), previous.begin());
+            copy(previous.begin(), previous.end(), occupation.begin() + occupation_offset);
+            for (size_t t = 1; t < num_unique_event_times; ++t) {
+                fill(current.begin(), current.end(), 0);
+                const size_t current_matrix = t * dim;
+                const size_t previous_matrix = current_matrix - dim;
+                for (size_t from_state = 0; from_state < num_states; ++from_state) {
+                    const double previous_probability = previous[from_state];
+                    for (size_t to_state = 0; to_state < num_states; ++to_state) {
+                        const size_t matrix_index = from_state * num_states + to_state;
+                        double contribution = na[current_matrix + matrix_index] - na[previous_matrix + matrix_index];
+                        if (from_state == to_state) {
+                            ++contribution;
+                        }
+                        current[to_state] += previous_probability * contribution;
+                    }
+                }
+                copy(current.begin(), current.end(), occupation.begin() + occupation_offset + t * num_states);
+                previous.swap(current);
+            }
+
+            // the observation probabilities at the event times and just before the endpoint
+            componentObservationCurve(workspace);
+            for (size_t t = 0; t < num_unique_event_times; ++t) {
+                const size_t source_id = event_censoring_time_ids[t];
+                row[t] = source_id < num_censoring_times ? workspace.curve.at(source_id) : 1.0;
+            }
+            row[num_unique_event_times] = left_limit_id < num_censoring_times ? workspace.curve.at(left_limit_id) : 1.0;
+          } catch (const std::exception& error) {
+            worker_errors[worker_id] = error.what();
+          }
+        }
+    }
+    for (const string& error : worker_errors) {
+        if (!error.empty()) {
+            throw runtime_error(error);
+        }
+    }
+
+    vector<vector<double>> result;
+    result.reserve(2);
+    result.push_back(std::move(occupation));
+    result.push_back(std::move(compressed));
+    return result;
+}
+
+void MultistateForest::prepareLeafEstimators() {
+    if (!component_aggregation) {
+        return;
+    }
+    vector<string> tree_errors(ntrees);
+    #pragma omp parallel for schedule(dynamic) num_threads(this->nworkers)
+    for (size_t j = 0; j < ntrees; ++j) {
+      try {
+        static_cast<MultistateTree*>(trees[j].get())->computeLeafEstimatorsLazy();
+      } catch (const std::exception& error) {
+        tree_errors[j] = error.what();
+      }
+    }
+    for (const string& error : tree_errors) {
+        if (!error.empty()) {
+            throw runtime_error(error);
+        }
+    }
+}
+
+void MultistateForest::releaseLeafEstimators() {
+    if (!component_aggregation) {
+        return;
+    }
+    // the variable importance caches hold leaf curves as well
+    clearVIMPCache();
+    for (unique_ptr<Tree>& tree : trees) {
+        static_cast<MultistateTree*>(tree.get())->releaseLeafEstimators();
+    }
 }

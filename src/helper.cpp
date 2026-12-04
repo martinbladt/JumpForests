@@ -302,3 +302,98 @@ vector<double> observationProbabilityCurve(size_t num_censoring_times, const vec
     }
     return curve;
 }
+
+void weightedObservationProbabilityCurve(size_t num_censoring_times, const vector<uint32_t>& observations,
+                                         const vector<int64_t>& units, int64_t total, const vector<size_t>& entry_ids,
+                                         const vector<size_t>& endpoint_ids, const vector<uint8_t>& censoring_states,
+                                         bool& has_zero_entries, StepCurve& curve, vector<WeightedCurveRecord>& records) {
+    records.clear();
+    int64_t num_initially_at_risk = 0;
+    for (uint32_t i : observations) {
+        const int64_t weight = units[i];
+        const size_t endpoint_id = endpoint_ids[i];
+        const size_t entry_id = entry_ids[i];
+        // as in observationProbabilityCurve: an observation entering in an absorbing state is never at risk
+        if (entry_id > endpoint_id || entry_id >= num_censoring_times) {
+            continue;
+        }
+        if (entry_id == 0) {
+            num_initially_at_risk += weight;
+        } else {
+            // entries join the risk set at entry_id, and the curve already accounts for them one grid time earlier
+            records.push_back({entry_id, weight, 0, 0});
+            records.push_back({entry_id - 1, 0, 0, 0});
+        }
+        if (endpoint_id >= num_censoring_times) {
+            continue;
+        }
+        if (censoring_states[i] == 0) {
+            records.push_back({endpoint_id, 0, weight, 0});
+        } else {
+            records.push_back({endpoint_id, 0, 0, weight});
+        }
+    }
+    has_zero_entries = num_initially_at_risk > 0;
+
+    // one record per position, in increasing order (integer sums do not depend on the order of the observations)
+    sort(records.begin(), records.end(), [](const WeightedCurveRecord& a, const WeightedCurveRecord& b) {
+        return a.position < b.position;
+    });
+    size_t num_records = 0;
+    for (size_t k = 0; k < records.size(); ++k) {
+        if (num_records > 0 && records[num_records - 1].position == records[k].position) {
+            WeightedCurveRecord& merged = records[num_records - 1];
+            merged.entries += records[k].entries;
+            merged.events += records[k].events;
+            merged.censorings += records[k].censorings;
+        } else {
+            records[num_records++] = records[k];
+        }
+    }
+    records.resize(num_records);
+
+    /*
+      the recursion of observationProbabilityCurve at the recorded positions. At any other position nobody enters,
+      leaves or is about to enter, and the recursion multiplies by exactly one, so skipping it changes nothing
+    */
+    const double sample_size = static_cast<double>(total);
+    int64_t current_num_at_risk = num_initially_at_risk;
+    double previous = observations.empty() ? 1.0 : static_cast<double>(num_initially_at_risk) / sample_size;
+    double absorption_survival = 1.0;
+    curve.reset(previous);
+    curve.positions.reserve(num_records);
+    curve.values.reserve(num_records);
+    for (size_t k = 0; k < num_records; ++k) {
+        const WeightedCurveRecord& record = records[k];
+        current_num_at_risk += record.entries;
+        const int64_t next_entries = k + 1 < num_records && records[k + 1].position == record.position + 1 ?
+            records[k + 1].entries : 0;
+        const int64_t num_events = record.events;
+        const int64_t num_censored_endpoints = record.censorings;
+        if (current_num_at_risk > 0) {
+            absorption_survival *= 1.0 - static_cast<double>(num_events) / static_cast<double>(current_num_at_risk);
+        }
+        double denominator = static_cast<double>(current_num_at_risk) - static_cast<double>(num_events);
+        double value;
+        if (std::isnan(previous)) {
+            value = previous;
+        } else if (denominator > 0) {
+            if (next_entries == 0) {
+                value = previous * (1.0 - static_cast<double>(num_censored_endpoints) / denominator);
+            } else {
+                value = previous * (1.0 - (static_cast<double>(num_censored_endpoints) -
+                                           static_cast<double>(next_entries)) / denominator);
+            }
+        } else if (next_entries == 0) {
+            value = previous;
+        } else if (absorption_survival > 0) {
+            value = static_cast<double>(next_entries) / (sample_size * absorption_survival);
+        } else {
+            value = numeric_limits<double>::quiet_NaN();
+        }
+        curve.positions.push_back(record.position);
+        curve.values.push_back(value);
+        previous = value;
+        current_num_at_risk -= num_events + num_censored_endpoints;
+    }
+}

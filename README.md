@@ -104,6 +104,17 @@ truncated_forest <- jfforest(Surv(entry, time, status) ~ x1 + x2, data = surviva
 
 An observation is at risk on `(entry, time]`. Survival is the two-state (alive to dead) special case of the multi-state model with known initial distribution `c(1, 0)`, and the survival forests handle delayed entry exactly as the corresponding two-state forests: the cumulative hazards, the log-rank splitting rules, the probabilities of being under observation and the Brier and Kullback-Leibler errors and importance agree. The C-index compares a pair only if the longer-lived observation entered before the earlier event time; it remains available without observations entering at time zero, while the Brier and Kullback-Leibler errors are then `NA`.
 
+#### Aggregation
+
+By default (`aggregation = "estimator"`), a survival or multi-state forest averages the estimators of the leaves containing an observation, so every tree stores Nelson-Aalen estimators (and censoring curves) on the full time grid in each of its leaves. With `aggregation = "component"`, the trees store only which training observations make up each leaf, and a prediction is the leaf estimator of the training sample weighted by the forest weights `w_i(x) = (1 / B) sum_b c_ib(x) / |L_b(x)|`: the weighted Nelson-Aalen estimator, initial distribution and censoring curve (probability of being under observation with left truncation). This needs memory proportional to the number of trees times the sample size instead of the number of leaves times the length of the time grid, at the cost of computing the weighted estimators at prediction time:
+
+```R
+component_forest <- jfforest(MM ~ ., data = jump_data, feature_data = feature_data, aggregation = "component")
+weights <- jfforest.weights(component_forest)   # the OOB forest weights, one row per positive weight
+```
+
+The trees are the same under both aggregations, a forest of one tree predicts the same, and variable importance, which is computed tree by tree, does not depend on the aggregation. `jfforest.weights` returns the out-of-bag weights of the training observations (used by the out-of-bag predictions and errors), the weights of all trees (`oob = FALSE`), or the weights of new observations.
+
 For more in-depth examples of how to use the package for multi-state models, see [Example.html](Example/Example.html) or [Example.rmd](Example/Example.rmd).
 
 ### References

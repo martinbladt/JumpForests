@@ -7,6 +7,7 @@ Functions for multi-state trees
 #include "TreeMultistate.h"
 #include "TreeSurvival.h"
 #include <cmath>
+#include <map>
 
 namespace {
 
@@ -45,7 +46,8 @@ MultistateTree::MultistateTree(shared_ptr<const MultistatePositions> positions, 
                                shared_ptr<const MultistateResponseData> response_data,
                                shared_ptr<const vector<double>> fh_weights_a,
                                shared_ptr<const vector<double>> fh_weights_b,
-                               shared_ptr<const vector<double>> supplied_initial_distribution) :
+                               shared_ptr<const vector<double>> supplied_initial_distribution,
+                               bool store_members) :
     grid {positions != nullptr ? positions->grid : nullptr}, positions {std::move(positions)}, num_states {num_states},
     dim {static_cast<size_t>(num_states) * num_states}, save_predictions {save_predictions},
     supplied_initial_distribution {std::move(supplied_initial_distribution)},
@@ -58,6 +60,10 @@ MultistateTree::MultistateTree(shared_ptr<const MultistatePositions> positions, 
     if (this->supplied_initial_distribution != nullptr && this->supplied_initial_distribution->size() != num_states) {
         throw runtime_error("The supplied initial distribution must contain one probability per state");
     }
+    if (store_members && (!forest_tree || save_predictions)) {
+        throw runtime_error("Internal error: leaf memberships are only kept by forest trees without saved leaf curves");
+    }
+    this->store_members = store_members;
     this->node_obs.push_back(std::move(subset_indices));
     this->holdout_node_obs.push_back(std::move(estimation_indices));
     this->num_unique_event_times = grid->event_times.size();
@@ -213,11 +219,14 @@ void MultistateTree::prepareMultistateData() {
     if (response_data->has_delayed_entry) {
         num_entered.assign(num_unique_event_times * num_states, 0);
         num_entered_daughter.assign(num_unique_event_times * num_states, 0);
-        inherited_observation_curves.assign(1, nullptr);    // the root has no ancestor
+        if (!store_members) {
+            inherited_observation_curves.assign(1, nullptr);    // the root has no ancestor
+        }
     }
 
     // retain the exact estimation sample, including bootstrap multiplicities, if censoring is computed lazily
-    if (!save_predictions) {
+    // (a tree keeping its leaf memberships computes the curves from those instead)
+    if (!save_predictions && !store_members) {
         const vector<size_t>& estimation_sample = honest ? holdout_node_obs[0] : node_obs[0];
         if (data->getNumberOfObs() > numeric_limits<uint32_t>::max()) {
             throw runtime_error("Lazy multi-state censoring supports at most 2^32 - 1 observations");
@@ -592,7 +601,13 @@ void MultistateTree::bestSplitCategorical(size_t node_index, size_t feature, dou
 
 void MultistateTree::makeLeaf(size_t node_index) {
     // compute the matrices of Nelson--Aalen estimators and the vector of predicted initial distributions
-    computeNA(node_index);
+    if (store_members) {
+        // component aggregation keeps the estimation sample of the leaf instead of its curves
+        recordLeafMembers(node_index, honest ? holdout_node_obs[node_index] : node_obs[node_index]);
+        na.push_back(vector<double>());
+    } else {
+        computeNA(node_index);
+    }
     computeInitialDist(node_index);
 
     if (save_predictions) {
@@ -635,7 +650,11 @@ bool MultistateTree::createSplit(size_t node_index) {
     // if no split is possible, make the node a leaf
     if (current_node_obs.size() < 2 * min_node_size || depths[node_index] >= max_depth) {
         const vector<size_t>& estimation_obs = honest ? holdout_node_obs[node_index] : current_node_obs;
-        computeMultistateQuantities(estimation_obs, num_jumps, num_at_risk);
+        if (store_members) {
+            computeLeafInitialCounts(estimation_obs);
+        } else {
+            computeMultistateQuantities(estimation_obs, num_jumps, num_at_risk);
+        }
         makeLeaf(node_index);
         return true;
     }
@@ -686,7 +705,9 @@ bool MultistateTree::createSplit(size_t node_index) {
     }
     // if no best split is found, make the node a leaf
     if (best_split_val < 0) {
-        if (honest) {
+        if (honest && store_members) {
+            computeLeafInitialCounts(holdout_node_obs[node_index]);
+        } else if (honest) {
             computeMultistateQuantities(holdout_node_obs[node_index], num_jumps, num_at_risk);
         }
         // otherwise, use parent survival info already computed earlier
@@ -729,7 +750,11 @@ bool MultistateTree::createSplit(size_t node_index) {
       current node as a leaf instead of borrowing growing observations and silently weakening honesty.
     */
     if (honest && (holdout_left_indices.empty() || holdout_right_indices.empty())) {
-        computeMultistateQuantities(holdout_node_obs[node_index], num_jumps, num_at_risk);
+        if (store_members) {
+            computeLeafInitialCounts(holdout_node_obs[node_index]);
+        } else {
+            computeMultistateQuantities(holdout_node_obs[node_index], num_jumps, num_at_risk);
+        }
         makeLeaf(node_index);
         return true;
     }
@@ -760,7 +785,7 @@ bool MultistateTree::createSplit(size_t node_index) {
       sample. A daughter without them (and therefore every node below it) uses the curve of the nearest ancestor with
       such entries, which is this node if its own estimation sample has some. The curve is only computed when needed
     */
-    if (response_data->has_delayed_entry) {
+    if (response_data->has_delayed_entry && !store_members) {
         const vector<size_t>& parent_estimation = honest ? holdout_node_obs[node_index] : current_node_obs;
         const vector<size_t>& left_estimation = honest ? holdout_left_indices : best_left_indices;
         const vector<size_t>& right_estimation = honest ? holdout_right_indices : best_right_indices;
@@ -847,6 +872,25 @@ void MultistateTree::computeInitialDist(size_t node_index) {
 
 // computes the matrix of Nelson--Aalen estimators in node node_index
 void MultistateTree::computeNA(size_t node_index) {
+    this->na.push_back(leafNA());
+}
+
+/*
+  the time-zero row of the at-risk array of a leaf's estimation sample, its entries at time zero by state, which is all
+  computeInitialDist needs. A tree keeping its leaf memberships computes no leaf curves while growing
+*/
+void MultistateTree::computeLeafInitialCounts(const vector<size_t>& indices) {
+    fill(num_at_risk.begin(), num_at_risk.begin() + num_states, 0);
+    for (size_t i : indices) {
+        const size_t entry_id = response_data->entry_risk_ids[i];
+        if (entry_id < num_states) {
+            ++num_at_risk[entry_id];
+        }
+    }
+}
+
+// the Nelson--Aalen estimator of the jump and at-risk counts in num_jumps and num_at_risk
+vector<double> MultistateTree::leafNA() const {
     vector<double> na(num_unique_event_times * dim, 0);
 
     // each cumulative matrix starts as the preceding matrix, after which only observed transitions have to be updated
@@ -865,7 +909,7 @@ void MultistateTree::computeNA(size_t node_index) {
             }
         }
     }
-    this->na.push_back(std::move(na));
+    return na;
 }
 
 void MultistateTree::computeCensoringKM(size_t node_index) {
@@ -934,6 +978,11 @@ void MultistateTree::computeCensoringKMExternal(const vector<size_t>& indices, s
   set, while honest trees must use their holdout sample rather than every observation which happens to route to a leaf.
 */
 void MultistateTree::computeCensoringKMLazy() {
+    if (store_members) {
+        // a tree keeping its leaf memberships computes all its leaf curves from those
+        computeLeafEstimatorsLazy();
+        return;
+    }
     if (censoring_km_ready) {
         return;
     }
@@ -959,6 +1008,89 @@ void MultistateTree::computeCensoringKMLazy() {
     vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
     positions.reset();
     censoring_km_ready = true;
+}
+
+/*
+  component aggregation: the leaf Nelson--Aalen estimators and observation-probability curves from the leaf memberships.
+  The counts of a leaf's estimation sample do not depend on the order of its observations, so the estimators equal those
+  computed while growing. A leaf without entries at time zero in its estimation sample uses the curve of its nearest
+  ancestor with such entries, whose estimation sample is the range of that node, exactly as while growing
+*/
+void MultistateTree::computeLeafEstimatorsLazy() {
+    if (!store_members || leaf_estimators_ready) {
+        return;
+    }
+    if (response_data == nullptr || positions == nullptr) {
+        throw runtime_error("Internal error: the leaf memberships have lost their training data");
+    }
+    na.assign(num_nodes, vector<double>());
+    KM_censoring_full.assign(num_nodes, vector<double>());
+    num_jumps.assign(num_unique_event_times * dim, 0);
+    num_at_risk.assign(num_unique_event_times * num_states, 0);
+    num_censored.assign(num_unique_event_times * num_states, 0);
+    if (response_data->has_delayed_entry) {
+        num_entered.assign(num_unique_event_times * num_states, 0);
+    }
+
+    const bool left_truncated = data->isLeftTruncated();
+    map<uint32_t, shared_ptr<const vector<double>>> ancestor_curves;
+    vector<size_t> indices;
+    for (size_t node = 0; node < num_nodes; ++node) {
+        if (left_daughters[node] != 0) {
+            continue;
+        }
+        indices.assign(members.begin() + member_begin[node], members.begin() + member_end[node]);
+        computeMultistateQuantities(indices, num_jumps, num_at_risk);
+        na[node] = leafNA();
+
+        bool has_zero_entries = false;
+        vector<double> curve = observationProbabilityCurve(indices, has_zero_entries);
+        if (left_truncated && !has_zero_entries) {
+            const uint32_t ancestor = zero_entry_nodes[node];
+            if (ancestor == noNode()) {
+                curve.assign(num_censoring_times, numeric_limits<double>::quiet_NaN());
+            } else {
+                shared_ptr<const vector<double>>& cached = ancestor_curves[ancestor];
+                if (cached == nullptr) {
+                    vector<size_t> ancestor_indices(members.begin() + member_begin[ancestor], members.begin() + member_end[ancestor]);
+                    bool ancestor_has_zero_entries = false;
+                    cached = make_shared<const vector<double>>(observationProbabilityCurve(ancestor_indices, ancestor_has_zero_entries));
+                }
+                curve = *cached;
+            }
+        }
+        KM_censoring_full[node] = std::move(curve);
+    }
+
+    vector<size_t>().swap(num_jumps);
+    vector<size_t>().swap(num_at_risk);
+    vector<size_t>().swap(num_censored);
+    vector<size_t>().swap(num_entered);
+    leaf_estimators_ready = true;
+    censoring_km_ready = true;
+}
+
+void MultistateTree::releaseLeafEstimators() {
+    if (!store_members) {
+        return;
+    }
+    vector<vector<double>>(num_nodes).swap(na);
+    vector<vector<double>>().swap(KM_censoring_full);
+    leaf_estimators_ready = false;
+    censoring_km_ready = false;
+}
+
+bool MultistateTree::observationCurvesAvailable() const {
+    if (store_members) {
+        // some estimation observation enters at time zero exactly when the root (the whole estimation sample) has one
+        return !zero_entry_nodes.empty() && zero_entry_nodes[0] != noNode();
+    }
+    for (const vector<double>& curve : KM_censoring_full) {
+        if (!curve.empty()) {
+            return !std::isnan(curve[0]);
+        }
+    }
+    return false;
 }
 
 // splitting rules for multi-state trees
@@ -1297,27 +1429,23 @@ vector<vector<double>> MultistateTree::computeErrorPredictions(const Data& new_d
   Without left truncation, H is the censoring survival function and these are the usual inverse probability of
   censoring weights, computed with the same floating-point operations as before.
 */
-vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions& positions,
-                                     const vector<double>& observation_probabilities) {
+namespace {
+/*
+  the weights of computeIPCWMultistate, with the observation probabilities of an observation at an event time and just
+  before its endpoint given by probability_at(row, j) and probability_before_endpoint(row, endpoint)
+*/
+template <typename ProbabilityAt, typename ProbabilityBeforeEndpoint>
+vector<double> computeIPCWMultistateCore(const Data& data, const MultistatePositions& positions,
+                                         ProbabilityAt probability_at, ProbabilityBeforeEndpoint probability_before_endpoint) {
     const vector<double>& unique_event_times = positions.grid->event_times;
-    // the last grid time at or before each event time (num_censoring_times if there is none)
-    const vector<size_t>& censoring_time_ids = positions.grid->event_censoring_time_ids;
     const size_t num_obs = data.getNumberOfObs();
     const size_t num_unique_event_times = unique_event_times.size();
-    const size_t num_censoring_times = positions.grid->censoring_times.size();
-    if (observation_probabilities.size() != num_obs * num_censoring_times) {
-        throw invalid_argument("The observation-probability curves do not match the observations and censoring grid");
-    }
-    if (positions.censoring_endpoint_ids.size() != num_obs) {
-        throw invalid_argument("The multi-state response positions do not match the data");
-    }
     const vector<double>& times = data.getTimes();
     const vector<size_t>& last_observed_times = data.getLastObservedTimes();
     const vector<uint8_t>& censoring_states = data.getCensoringStates();
     vector<double> weights(num_obs * num_unique_event_times, 0);
 
     for (size_t row = 0; row < num_obs; ++row) {
-        const size_t curve_offset = row * num_censoring_times;
         const double time = times[last_observed_times[row]];
         const double entry_time = data.getEntryTime(row);
         const bool uncensored = censoring_states[row] == 0;
@@ -1325,11 +1453,7 @@ vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions
         const bool witnessed = uncensored && (time > entry_time || time == 0);
 
         // H(T-): the curve at the last grid time before T, or H(0) for an absorption at time zero
-        double censoring_before_event = 1;
-        const size_t left_limit_id = positions.endpointLeftLimitID(row, time);
-        if (left_limit_id < num_censoring_times) {
-            censoring_before_event = observation_probabilities[curve_offset + left_limit_id];
-        }
+        const double censoring_before_event = probability_before_endpoint(row, time);
 
         for (size_t j = 0; j < num_unique_event_times; ++j) {
             // the state is unobserved before the entry time
@@ -1343,8 +1467,7 @@ vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions
                 }
             }
             else if (time > unique_event_times[j]) {
-                double cens = censoring_time_ids[j] == num_censoring_times ? 1 :
-                    observation_probabilities[curve_offset + censoring_time_ids[j]];
+                double cens = probability_at(row, j);
                 if (cens > 0) {
                     weights[index] = 1 / (num_obs * cens);
                 }
@@ -1353,6 +1476,50 @@ vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions
         }
     }
     return weights;
+}
+}
+
+vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions& positions,
+                                     const vector<double>& observation_probabilities) {
+    // the last grid time at or before each event time (num_censoring_times if there is none)
+    const vector<size_t>& censoring_time_ids = positions.grid->event_censoring_time_ids;
+    const size_t num_obs = data.getNumberOfObs();
+    const size_t num_censoring_times = positions.grid->censoring_times.size();
+    if (observation_probabilities.size() != num_obs * num_censoring_times) {
+        throw invalid_argument("The observation-probability curves do not match the observations and censoring grid");
+    }
+    if (positions.censoring_endpoint_ids.size() != num_obs) {
+        throw invalid_argument("The multi-state response positions do not match the data");
+    }
+    return computeIPCWMultistateCore(data, positions,
+        [&](size_t row, size_t j) {
+            return censoring_time_ids[j] == num_censoring_times ? 1.0 :
+                observation_probabilities[row * num_censoring_times + censoring_time_ids[j]];
+        },
+        [&](size_t row, double time) {
+            const size_t left_limit_id = positions.endpointLeftLimitID(row, time);
+            return left_limit_id < num_censoring_times ?
+                observation_probabilities[row * num_censoring_times + left_limit_id] : 1.0;
+        });
+}
+
+vector<double> computeIPCWMultistateCompressed(const Data& data, const MultistatePositions& positions,
+                                               const vector<double>& compressed_probabilities) {
+    const size_t num_obs = data.getNumberOfObs();
+    const size_t row_size = positions.grid->event_times.size() + 1;
+    if (compressed_probabilities.size() != num_obs * row_size) {
+        throw invalid_argument("The compressed observation probabilities do not match the observations and event times");
+    }
+    if (positions.censoring_endpoint_ids.size() != num_obs) {
+        throw invalid_argument("The multi-state response positions do not match the data");
+    }
+    return computeIPCWMultistateCore(data, positions,
+        [&](size_t row, size_t j) {
+            return compressed_probabilities[row * row_size + j];
+        },
+        [&](size_t row, double) {
+            return compressed_probabilities[row * row_size + row_size - 1];
+        });
 }
 
 // same function as above but where the occupation probabilities are instead given by a flattened vector

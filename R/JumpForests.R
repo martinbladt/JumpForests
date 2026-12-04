@@ -804,6 +804,57 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   truncation. `NULL` (the default) estimates the initial distribution from
 #'   the observations entering at time zero.
 #'
+#' @param aggregation How a survival or multi-state forest combines its trees;
+#'   see the section on aggregation. `"estimator"` (the default) averages the
+#'   leaf estimators of the trees, and `"component"` averages their components
+#'   through forest weights. Only `"estimator"` is valid for regression and
+#'   classification.
+#'
+#' @section Aggregation:
+#'   With `aggregation = "estimator"`, the prediction for an observation `x` is
+#'   the average over the trees of the estimators in the leaves containing `x`:
+#'   the Nelson--Aalen estimators (cumulative hazards for survival), the initial
+#'   distributions and the censoring curves (probabilities of being under
+#'   observation with left truncation). Each tree stores these curves for all
+#'   its leaves.
+#'
+#'   With `aggregation = "component"`, the trees store which training
+#'   observations make up each leaf instead, and the forest combines the counts
+#'   behind the leaf estimators. Training observation `i` gets the forest weight
+#'   \deqn{w_i(x) = \frac{1}{B} \sum_{b=1}^{B} \frac{c_{ib}(x)}{|L_b(x)|},}{w_i(x) = (1 / B) sum_b c_ib(x) / |L_b(x)|,}
+#'   where \eqn{L_b(x)}{L_b(x)} is the leaf of `x` in tree `b`,
+#'   \eqn{c_{ib}(x)}{c_ib(x)} the number of times `i` belongs to the estimation
+#'   sample of that leaf (its holdout sample for honest trees, with bootstrap
+#'   multiplicities) and \eqn{|L_b(x)|}{|L_b(x)|} the size of that sample, so the
+#'   weights sum to one (a leaf of an honest survival tree may have an empty
+#'   estimation sample, and such trees are left out of `B`, whereas
+#'   `aggregation = "estimator"` averages in the zero cumulative hazard of the
+#'   empty leaf). The forest estimators are the leaf estimators of the
+#'   weighted sample: the Nelson--Aalen increments
+#'   \eqn{\sum_i w_i dN_{ijk}(t) / \sum_i w_i Y_{ij}(t)}{sum_i w_i dN_ijk(t) / sum_i w_i Y_ij(t)}
+#'   for the transitions from state `j` to `k` (or the deaths of survival data),
+#'   with \eqn{N_{ijk}}{N_ijk} counting transitions and \eqn{Y_{ij}}{Y_ij}
+#'   indicating being at risk in state `j`; the initial distribution, the
+#'   weighted share of the observations entering at time zero in each state;
+#'   and the weighted censoring curve or probability of being under
+#'   observation, computed as in the leaves. A leaf weights its observations
+#'   equally, so a forest of one tree predicts the same under both
+#'   aggregations, and with left truncation a weighted sample without
+#'   observations entering at time zero uses the nearest ancestors of the leaves
+#'   with such observations, as a leaf does. Out-of-bag predictions and errors
+#'   use the weights of the out-of-bag trees, and the weights are available
+#'   through [jfforest.weights()].
+#'
+#'   The trees are grown in the same way, and a seed gives the same trees under
+#'   both aggregations. Component aggregation needs much less memory for
+#'   forests with many leaves and a long time grid: each tree stores its
+#'   estimation sample once (one integer per observation and copy), instead of
+#'   curves of `length(unique.event.times)` values (times `num_states^2` for
+#'   multi-state models) in every leaf, while predictions take more work, as
+#'   the weighted estimators are computed for every predicted observation.
+#'   Variable importance is computed tree by tree from the leaf estimators,
+#'   and is therefore the same under both aggregations (see [jfforest.vimp()]).
+#'
 #' @section Left truncation:
 #'   Multi-state observations may enter after time zero (delayed entry). An
 #'   observation with entry time `L` and censoring time `R` is at risk on
@@ -824,7 +875,9 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   `init.available`, `initial.distribution` and `init.leaf.sources`, the number
 #'   of leaves whose initial distribution is estimated, inherited from an ancestor,
 #'   supplied or unavailable (summed over trees for forests). Forest predictions
-#'   average the initial distributions of the trees whose leaves have one.
+#'   average the initial distributions of the trees whose leaves have one (with
+#'   `aggregation = "estimator"`; see the section on aggregation for
+#'   `aggregation = "component"`).
 #'
 #'   Prediction errors and variable importance weight each observation by the
 #'   inverse of its estimated probability of being observed. An observation is
@@ -875,9 +928,11 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #'   For left-truncated survival and multi-state data, it instead averages the
 #'   leaf estimates of the probability of being under observation (see the
 #'   section on left truncation) over the trees in which they are available.
-#'   OOB estimates require OOB trees for the observation. With
-#'   `save_predictions = FALSE`, survival and multi-state
-#'   prediction and error fields are initially `NULL`.
+#'   With `aggregation = "component"`, these are instead the estimates of the
+#'   weighted OOB sample (see the section on aggregation). OOB estimates
+#'   require OOB trees for the observation. With `save_predictions = FALSE`,
+#'   survival and multi-state prediction and error fields are initially
+#'   `NULL`. Survival and multi-state forests report their `aggregation`.
 #' @md
 #' @export
 #'
@@ -885,8 +940,14 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry = NULL, min_node_size = NULL, max_depth = NULL, nsplits = 10,
                      ntrees = NULL, honest = FALSE, swr = FALSE, sample_rate = NULL, double_bootstrap = FALSE, 
                      seed = NULL, nworkers = 0, save_predictions = TRUE, num_event_times = 0, state_weights = NULL,
-                     fh_weights_a = NULL, fh_weights_b = NULL, splitrule_par = NULL, initial_distribution = NULL) {
+                     fh_weights_a = NULL, fh_weights_b = NULL, splitrule_par = NULL, initial_distribution = NULL,
+                     aggregation = "estimator") {
   lhs <- as.character(formula[[2]])
+  aggregation <- normalize_aggregation(aggregation)
+  if (aggregation == "component" && !(lhs[1] %in% c("MM", "Surv"))) {
+    stop("aggregation = \"component\" is only available for survival and multi-state forests")
+  }
+  component_aggregation <- aggregation == "component"
   splitrule_par <- normalize_splitrule_par(splitrule_par)
   max_depth <- normalize_max_depth(max_depth)
   if (lhs[1] != "MM" && (!is.null(fh_weights_a) || !is.null(fh_weights_b))) {
@@ -1037,7 +1098,7 @@ jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry 
     result <- JFCppForest(3, processed_data$data, mtry, min_node_size, max_depth, nsplits, splitrule, ntrees, honest, swr,
                           sample_rate, double_bootstrap, response_indices, feature_indices, processed_data$categorical,
                           processed_data$unique_values, seed, nworkers, save_predictions, num_event_times,
-                          splitrule_par)
+                          splitrule_par, component_aggregation)
     result$categorical.levels <- processed_data$categorical_levels
     class(result) <- c("jf_forest", "list")
     return(result)
@@ -1092,7 +1153,8 @@ jfforest <- function(formula, data, feature_data = NULL, splitrule = NULL, mtry 
     result <- JFCppForestMultistate(data, max_response_length, num_states, processed_data$data, mtry, min_node_size,
                             max_depth, nsplits, splitrule, ntrees, honest, swr, sample_rate, double_bootstrap, feature_indices,
                             processed_data$categorical, processed_data$unique_values, seed, nworkers, save_predictions, 
-                            state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution)
+                            state_weights, num_event_times, fh_weights_a, fh_weights_b, initial_distribution,
+                            component_aggregation)
     inform_left_truncation(jump, initial_distribution)
     result$categorical.levels <- processed_data$categorical_levels
     result$predictions <- as_jf_multistate_predictions(result$predictions, result$unique.event.times, result$num.states)
@@ -1428,6 +1490,15 @@ normalize_splitrule_par <- function(splitrule_par) {
   as.numeric(splitrule_par)
 }
 
+# validates the aggregation argument of jfforest() and returns "estimator" or "component"
+normalize_aggregation <- function(aggregation) {
+  if (!is.character(aggregation) || length(aggregation) != 1 || is.na(aggregation) ||
+      !(aggregation %in% c("estimator", "component"))) {
+    stop("aggregation must be \"estimator\" or \"component\"")
+  }
+  aggregation
+}
+
 normalize_max_depth <- function(max_depth) {
   if (is.null(max_depth)) {
     return(Inf)
@@ -1457,7 +1528,9 @@ normalize_max_depth <- function(max_depth) {
 #'   valid for survival and multi-state forests. Estimates are averages of
 #'   leaf Kaplan-Meier censoring survival probabilities (for left-truncated
 #'   data, of the leaf probabilities of being under observation over the trees
-#'   in which they are available; see [jfforest()]).
+#'   in which they are available; see [jfforest()]), or with
+#'   `aggregation = "component"` the corresponding estimates of the weighted
+#'   sample.
 #' @param compute_initial Should predicted initial distributions also be returned?
 #'   With left truncation, a leaf without observations entering at time zero
 #'   uses its nearest ancestor's estimate; an initial distribution that cannot be
@@ -1474,6 +1547,9 @@ normalize_max_depth <- function(max_depth) {
 #'   estimates use all trees. Training censoring estimates require OOB trees
 #'   for the observation. With deferred predictions, this call
 #'   computes the requested estimates; use the returned object to access them.
+#'   A forest fitted with `aggregation = "component"` computes its estimates
+#'   from the forest weights of each predicted observation (see the section on
+#'   aggregation in [jfforest()]).
 #'
 #' @return Regression: A numeric vector with one predicted response per training
 #'   observation. With `new_data`, a numeric matrix with one column and one
@@ -1619,7 +1695,9 @@ jfforest.predict <- function(forest_list, new_data = NULL, compute_censoring = F
 #'   observed, as described in the section on left truncation in [jfforest()];
 #'   without truncation they are the usual inverse censoring probability
 #'   weights. The leaf estimates of the probability of being under observation
-#'   are averaged over the (OOB) trees in which they are available. OOB errors
+#'   are averaged over the (OOB) trees in which they are available (with
+#'   `aggregation = "component"`, the probability is estimated from the
+#'   weighted (OOB) sample instead). OOB errors
 #'   leave out observations whose OOB trees have no initial distribution, as
 #'   they leave out observations without OOB trees. Evaluation paths may enter
 #'   after time zero and are scored from their entry time on. They are weighted
@@ -1828,7 +1906,14 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
 #'   `sample_rate = 1` leaves none. Survival concordance also needs comparable
 #'   survival pairs, and probability scores need observed event times.
 #'   Required leaf estimates are computed when needed, so fitting with
-#'   `save_predictions = FALSE` does not prevent VIMP calculation.
+#'   `save_predictions = FALSE` does not prevent VIMP calculation. Importance
+#'   is computed tree by tree, so it does not depend on the aggregation of the
+#'   forest: with the same seeds, a forest fitted with
+#'   `aggregation = "component"` gives the same importance as one fitted with
+#'   `aggregation = "estimator"`. Such a forest computes the leaf estimates of
+#'   all its trees from its leaf memberships for the call, which temporarily
+#'   needs the memory of an estimator-aggregated forest, and frees them
+#'   afterwards.
 #'   For an all-feature call, separate seeds are generated for each feature;
 #'   a single-feature call with the same seed need not give the identical value.
 #'
@@ -1856,6 +1941,74 @@ jfforest.vimp <- function(forest_list, feature = NULL, seed = NULL, method = "pe
     names(values) <- feature
   }
   as_jf_vimp(values)
+}
+
+#' Forest weights of a component-aggregated forest
+#'
+#' @param forest_list A survival or multi-state forest fitted by [jfforest()]
+#'   with `aggregation = "component"`.
+#' @param new_data Optional data.frame containing all fitted feature names, as
+#'   for [jfforest.predict()]. `NULL` (the default) returns the weights of the
+#'   training observations.
+#' @param oob For the training observations, whether to use only the trees in
+#'   which an observation is out of bag (`TRUE`, the default), as the OOB
+#'   predictions and errors do, or all trees, as the training predictions do.
+#'   Ignored with `new_data`, whose weights use all trees.
+#'
+#' @details The forest weight of training observation `i` for an observation
+#'   `x` is
+#'   \deqn{w_i(x) = \frac{1}{B} \sum_{b=1}^{B} \frac{c_{ib}(x)}{|L_b(x)|},}{w_i(x) = (1 / B) sum_b c_ib(x) / |L_b(x)|,}
+#'   with the sum over the `B` trees used, \eqn{L_b(x)}{L_b(x)} the leaf of `x`
+#'   in tree `b`, \eqn{c_{ib}(x)}{c_ib(x)} the number of times `i` belongs to the
+#'   estimation sample of that leaf (its holdout sample for honest trees, with
+#'   bootstrap multiplicities) and \eqn{|L_b(x)|}{|L_b(x)|} the size of that
+#'   sample. The weights of an observation sum to one, and the predictions of
+#'   the forest are the leaf estimators of the weighted sample (see the section
+#'   on aggregation in [jfforest()]). A leaf of an honest survival tree may have
+#'   an empty estimation sample; such trees are left out of `B`. A training
+#'   observation without out-of-bag trees has no out-of-bag weights, and an
+#'   observation whose leaves all have empty estimation samples has no weights.
+#'
+#' @return A data.frame with one row for every positive weight, sorted by `row`
+#'   and `observation`: `row` is the observation `x` (a row of the training
+#'   data, or of `new_data`), `observation` the training observation `i` and
+#'   `weight` the weight \eqn{w_i(x)}{w_i(x)}.
+#' @md
+#' @export
+#'
+jfforest.weights <- function(forest_list, new_data = NULL, oob = TRUE) {
+  if (!(forest_list$tree.type %in% c("Survival", "Multi-state"))) {
+    stop("Forest weights are only available for survival and multi-state forests")
+  }
+  if (forest_aggregation(forest_list) != "component") {
+    stop("Forest weights need a forest fitted with aggregation = \"component\"")
+  }
+  if (!is.logical(oob) || length(oob) != 1 || is.na(oob)) {
+    stop("oob must be TRUE or FALSE")
+  }
+  if (is.null(new_data)) {
+    weights <- JFCppForestWeightsTraining(forest_list, oob)
+  } else {
+    if (!is.data.frame(new_data)) {
+      stop("new_data must be a data.frame containing the fitted features")
+    }
+    covariates <- forest_list$feature.names
+    missing_columns <- setdiff(covariates, names(new_data))
+    if (length(missing_columns) > 0) {
+      stop("new_data is missing column(s): ", paste(missing_columns, collapse = ", "))
+    }
+    new_data <- new_data[, covariates, drop = FALSE]
+    feature_indices <- which(names(new_data) %in% covariates) - 1
+    processed_data <- preprocess_data(new_data, forest_list$categorical.levels)
+    weights <- JFCppForestWeights(forest_list, processed_data$data, feature_indices, processed_data$categorical,
+                                  processed_data$unique_values)
+  }
+  data.frame(row = weights$row, observation = weights$observation, weight = weights$weight)
+}
+
+# the aggregation of a fitted survival or multi-state forest ("estimator" for forests fitted before the option existed)
+forest_aggregation <- function(forest_list) {
+  if (is.null(forest_list$aggregation)) "estimator" else forest_list$aggregation
 }
 
 #' Print information about a fitted JumpForests tree
@@ -2103,6 +2256,9 @@ print_forest <- function(forest_list) {
 
   # print info about the forest itself
   cat("Number of trees:", forest_list$num.trees,"\n")
+  if (forest_list$tree.type %in% c("Survival", "Multi-state")) {
+    cat("Aggregation:", forest_aggregation(forest_list), "\n")
+  }
   cat("Average number of nodes:", forest_list$avg.num.nodes, "\n")
   cat("Average number of terminal nodes:", forest_list$avg.num.terminal.nodes, "\n")
   cat("Average tree depth:", forest_list$avg.tree.depth, "\n")

@@ -29,7 +29,9 @@ this applies when \code{new_data} is supplied. Defaults to \code{FALSE}; only
 valid for survival and multi-state forests. Estimates are averages of
 leaf Kaplan-Meier censoring survival probabilities (for left-truncated
 data, of the leaf probabilities of being under observation over the trees
-in which they are available; see \code{\link[=jfforest]{jfforest()}}).}
+in which they are available; see \code{\link[=jfforest]{jfforest()}}), or with
+\code{aggregation = "component"} the corresponding estimates of the weighted
+sample.}
 
 \item{compute_initial}{Should predicted initial distributions also be returned?
 With left truncation, a leaf without observations entering at time zero
@@ -82,4 +84,7 @@ censoring estimates use OOB trees. With \code{new_data}, all returned
 estimates use all trees. Training censoring estimates require OOB trees
 for the observation. With deferred predictions, this call
 computes the requested estimates; use the returned object to access them.
+A forest fitted with \code{aggregation = "component"} computes its estimates
+from the forest weights of each predicted observation (see the section on
+aggregation in \code{\link[=jfforest]{jfforest()}}).
 }

@@ -1,5 +1,7 @@
 #include "Forest.h"
 
+#include <numeric>
+
 mt19937 makeVIMPTreeRNG(int feature_seed, size_t tree_id) {
     seed_seq::result_type seed_data[2] = {
         static_cast<seed_seq::result_type>(feature_seed),
@@ -7,6 +9,58 @@ mt19937 makeVIMPTreeRNG(int feature_seed, size_t tree_id) {
     };
     seed_seq tree_seed(seed_data, seed_data + 2);
     return mt19937(tree_seed);
+}
+
+void collectComponentWeights(const vector<pair<const Tree*, size_t>>& nodes, ComponentWeights& weights) {
+    weights.clear();
+    const uint64_t exact_limit = static_cast<uint64_t>(1) << 53;
+    const uint64_t rounded_scale = static_cast<uint64_t>(1) << 62;
+
+    // the number of contributing nodes and the least common multiple of their sizes, while it is small enough
+    uint64_t num_nodes = 0;
+    uint64_t common_multiple = 1;
+    bool exact = true;
+    for (const pair<const Tree*, size_t>& item : nodes) {
+        const uint64_t size = item.first->memberEnd(item.second) - item.first->memberBegin(item.second);
+        if (size == 0) {
+            continue;
+        }
+        ++num_nodes;
+        if (exact) {
+            const uint64_t factor = common_multiple / std::gcd(common_multiple, size);
+            if (factor > exact_limit / size) {
+                exact = false;
+            } else {
+                common_multiple = factor * size;
+            }
+        }
+    }
+    if (num_nodes == 0) {
+        return;
+    }
+    if (exact && common_multiple > exact_limit / num_nodes) {
+        exact = false;
+    }
+
+    for (const pair<const Tree*, size_t>& item : nodes) {
+        const Tree* tree = item.first;
+        const size_t begin = tree->memberBegin(item.second);
+        const size_t end = tree->memberEnd(item.second);
+        const uint64_t size = end - begin;
+        if (size == 0) {
+            continue;
+        }
+        const int64_t unit = static_cast<int64_t>(exact ? common_multiple / size : rounded_scale / (num_nodes * size));
+        const vector<uint32_t>& members = tree->getMembers();
+        for (size_t k = begin; k < end; ++k) {
+            const uint32_t observation = members[k];
+            if (weights.units[observation] == 0) {
+                weights.touched.push_back(observation);
+            }
+            weights.units[observation] += unit;
+        }
+        weights.total += unit * static_cast<int64_t>(size);
+    }
 }
 
 void Forest::initialise(shared_ptr<Data> data, unsigned int mtry, unsigned int min_node_size, double max_depth, unsigned int nsplits,

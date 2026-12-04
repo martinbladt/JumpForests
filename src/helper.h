@@ -66,4 +66,43 @@ vector<double> observationProbabilityCurve(size_t num_censoring_times, const vec
                                            const vector<size_t>& entry_ids, const vector<size_t>& endpoint_ids,
                                            const vector<uint8_t>& censoring_states, bool& has_zero_entries);
 
+/*
+  A right-continuous step function on the positions 0, 1, ... of a grid: initial before positions[0] and values[k] from
+  positions[k] until the next position. Used for curves that change at few of the grid positions
+*/
+struct StepCurve {
+  double initial = 1.0;
+  vector<size_t> positions;
+  vector<double> values;
+  void reset(double initial_value) {
+    initial = initial_value;
+    positions.clear();
+    values.clear();
+  }
+  double at(size_t position) const {
+    const size_t k = static_cast<size_t>(upper_bound(positions.begin(), positions.end(), position) - positions.begin());
+    return k == 0 ? initial : values[k - 1];
+  }
+};
+
+// the weighted counts of one grid position (workspace of weightedObservationProbabilityCurve)
+struct WeightedCurveRecord {
+  size_t position;
+  int64_t entries;
+  int64_t events;
+  int64_t censorings;
+};
+
+/*
+  observationProbabilityCurve for a weighted sample: observation i of observations counts units[i] > 0 times, and total
+  is the sum of the units (the weighted sample size). The counts are integers, so the curve is computed with the same
+  floating-point operations as observationProbabilityCurve; with unit weights the two are identical. The curve changes
+  only at the grid positions of the endpoints and entries and just before the entries, and is computed at these
+  positions only, as a step curve
+*/
+void weightedObservationProbabilityCurve(size_t num_censoring_times, const vector<uint32_t>& observations,
+                                         const vector<int64_t>& units, int64_t total, const vector<size_t>& entry_ids,
+                                         const vector<size_t>& endpoint_ids, const vector<uint8_t>& censoring_states,
+                                         bool& has_zero_entries, StepCurve& curve, vector<WeightedCurveRecord>& records);
+
 #endif // HELPER_H

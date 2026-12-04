@@ -89,7 +89,8 @@ public:
             shared_ptr<const MultistateResponseData> response_data = nullptr,
             shared_ptr<const vector<double>> fh_weights_a = nullptr,
             shared_ptr<const vector<double>> fh_weights_b = nullptr,
-            shared_ptr<const vector<double>> supplied_initial_distribution = nullptr);
+            shared_ptr<const vector<double>> supplied_initial_distribution = nullptr,
+            bool store_members = false);
 
   shared_ptr<const MultistateGrid> getGrid() const {
     return grid;
@@ -133,10 +134,16 @@ public:
   void computeCensoringKMLazy();
   // the observation-probability curve of an estimation sample on the censoring grid (see the definition)
   vector<double> observationProbabilityCurve(const vector<size_t>& indices, bool& has_zero_entries) const;
-  void releasePredictionNodeIDs() {
-    // forest predictions route observations directly, so retaining one node ID per observation and tree is unnecessary
-    vector<size_t>().swap(prediction_node_IDs);
-  }
+  /*
+    component aggregation: a forest tree keeps its leaf memberships (see Tree) instead of leaf curves. The leaf
+    Nelson--Aalen estimators and observation-probability curves, which the tree-by-tree variable importance needs, are
+    computed from the memberships on request; they equal those an estimator-aggregation tree computes while growing
+  */
+  void computeLeafEstimatorsLazy();
+  // frees the leaf curves computed by computeLeafEstimatorsLazy (component aggregation only)
+  void releaseLeafEstimators();
+  // whether the observation-probability curves can be estimated: some estimation observation enters at time zero
+  bool observationCurvesAvailable() const;
 private:
   shared_ptr<const MultistateGrid> grid;                // the event-time and censoring grids, kept by the fitted tree
   size_t num_unique_event_times;                        // number of unique event times
@@ -164,6 +171,7 @@ private:
   vector<uint32_t> censoring_indices;                   // compact estimation sample retained for lazy forest censoring
   bool forest_tree;                                     // forest predictions route rows and do not retain one leaf ID per row
   bool censoring_km_ready = false;                      // prevents an empty retained sample from looking like completed work
+  bool leaf_estimators_ready = false;                   // component aggregation: the leaf curves have been computed
 
   // source-state-specific exponents for the Fleming--Harrington splitting rule
   shared_ptr<const vector<double>> fh_weights_a;
@@ -233,6 +241,8 @@ private:
   void makeLeaf(size_t node_index);                               // helper function for making a node a leaf
   bool createSplit(size_t node_index) override;                   // returns true if leaf, computes best split
   void computeInitialDist(size_t node_index);                     // computes the initial distribution in a terminal node
+  vector<double> leafNA() const;                                  // the Nelson--Aalen estimator of the current at-risk and jump counts
+  void computeLeafInitialCounts(const vector<size_t>& indices);   // component aggregation: only the time-zero at-risk row of a leaf
   void computeNA(size_t node_index);                              // computes the Nelson--Aalen estimator in a terminal node
   void computeCensoringKM(size_t node_index);                     // computes the KM estimator for the censoring distribution in a terminal node
   void bestSplitContinuous(size_t node_index, size_t feature, double& best_split_val, size_t& best_feature, vector<double>& best_threshold);  // computes the best split for a chosen continuous feature
@@ -267,8 +277,20 @@ private:
     if (save_predictions) {
       vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
     }
-    response_data.reset();
     vector<vector<size_t>>().swap(jump_event_time_ids);
+    if (store_members) {
+      /*
+        lay out the leaf memberships. The response representation and the training positions (both shared with the
+        forest) are kept, since the leaf estimators may be computed from the memberships later
+      */
+      const vector<size_t>& entry_risk_ids = response_data->entry_risk_ids;
+      const size_t num_states_local = num_states;
+      finaliseMembers([&entry_risk_ids, num_states_local](uint32_t observation) {
+        return entry_risk_ids[observation] < num_states_local;
+      });
+    } else {
+      response_data.reset();
+    }
     if (save_predictions) {
       censoring_km_ready = true;
       positions.reset();
@@ -307,6 +329,13 @@ vector<double> observationProbabilityCurve(const Data& data, const MultistatePos
 // inverse probability of observation weights for multi-state scores (one row of event-time weights per observation)
 vector<double> computeIPCWMultistate(const Data& data, const MultistatePositions& positions,
                                      const vector<double>& observation_probabilities);
+/*
+  as computeIPCWMultistate, from compressed curves: for each observation, the values H(t) at the event times (1 where no
+  censoring-grid time precedes the event time) followed by its left limit H(T-) at the observation's endpoint T (1 where
+  there is none), num_event_times + 1 values per observation instead of a complete curve on the censoring grid
+*/
+vector<double> computeIPCWMultistateCompressed(const Data& data, const MultistatePositions& positions,
+                                               const vector<double>& compressed_probabilities);
 
 // error computations for multi-states
 vector<double> computeKLScoreCppMultistate(const vector<bool>& states_ind, const vector<double>& weights, const vector<double>& unique_event_times,
