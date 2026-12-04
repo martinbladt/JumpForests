@@ -69,11 +69,6 @@ public:
   */
   bool censoringCurvesAvailable() const;
 
-  // prediction for survival trees
-  ValueType predict(const vector<double>& x) override {
-    return chf[predictionLeafID(x)];
-  }
-
   vector<double> computePredictions(const Data& new_data);
   pair<vector<double>, vector<double>> computePredictionsCensoring(const Data& new_data);
   void computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index);

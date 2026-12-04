@@ -4,13 +4,10 @@
 
 #include "Data.h"
 #include <memory>
-#include <variant>
 #include <optional>
 #include <limits>
 
 using namespace std;
-// so that we may handle predictions for different types of trees (extend continuously)
-using ValueType = variant<double, size_t, vector<double>, vector<vector<double>>>;
 
 class Tree {
 public:
@@ -24,9 +21,6 @@ public:
 
   // grows the tree
   void grow();
-
-  // predicted value depending on the type of tree (must be overriden by a derived Tree class)
-  virtual ValueType predict(const vector<double>& x) = 0;               // predicting on a single observation
 
   // returns the ID of the leaf containing x
   size_t predictionLeafID(const vector<double>& x);

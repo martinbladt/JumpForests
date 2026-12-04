@@ -131,17 +131,6 @@ double vector_sum(const vector<double>& vec) {
     return sum;
 }
 
-// computes the vector of column sums of a flattened d x d matrix (by row)
-vector<int> columnSums(const vector<int>& matrix, size_t d) {
-    vector<int> result(d);
-    for (size_t i = 0; i < d; ++i) {
-        for (size_t j = 0; j < d; ++j) {
-            result[i] += matrix[i + d * j];
-        }
-    }
-    return result;
-}
-
 // computes the transpose of a flattened matrix in a flattened vector of matrices
 vector<size_t> transpose(const vector<size_t>& matrix, size_t begin, size_t end) {
     size_t dim = end - begin + 1;
@@ -153,83 +142,6 @@ vector<size_t> transpose(const vector<size_t>& matrix, size_t begin, size_t end)
         }
     }
     return result;
-}
-
-// subtracts two flattened d x d matrices where the first matrix is selected from a flattened vector of matrices
-vector<int> subtractMatrices(const vector<size_t>& matrix1, size_t begin, size_t end, const vector<size_t>& matrix2) {
-    size_t dim = end - begin + 1;
-    size_t d = static_cast<size_t>(sqrt(dim));
-    vector<int> result(dim);
-    for (size_t i = 0; i < d; ++i) {
-        for (size_t j = 0; j < d; ++j) {
-            result[i * d + j] = matrix1[begin + i * d + j] - matrix2[i * d + j];
-        }
-    }
-    return result;
-}
-
-// takes a vector of flattened d x d matrices and computes the cumulative sums of these (used for error computation, not fitting)
-// difference is that computations take place in t and not t-
-void cumulativeMatrixSumsNoDelay(vector<size_t>& acc_matrix, const vector<size_t>& matrix, size_t d) {
-    size_t dim = d * d;
-    size_t num_matrices = matrix.size() / dim;
-
-    // initialise the first matrix
-    for (size_t j = 0; j < d; ++j) {
-        for (size_t k = 0; k < d; ++k) {
-            acc_matrix[j * d + k] =  matrix[j * d + k]; // = 0 originally
-        }
-    }
-    // now update the matrix
-    for (size_t i = 1; i < num_matrices; ++i) {
-        for (size_t j = 0; j < d; ++j) {
-            for (size_t k = 0; k < d; ++k) {
-                size_t index = i * dim + j * d + k;
-                acc_matrix[index] = acc_matrix[index - dim] + matrix[index];
-                //acc_matrix[i * dim + j * d + k] = acc_matrix[(i - 1) * dim + j * d + k] + matrix[i * dim + j * d + k];
-            }
-        }
-    }
-}
-
-void printVector(const vector<double>& vec) {
-    for (size_t i = 0; i < vec.size() - 1; ++i) {
-        Rcout << vec[i] << ", ";
-    }
-    Rcout << vec[vec.size() - 1] << endl;
-}
-
-void printVector(const vector<size_t>& vec, size_t stride_length) {
-    if (stride_length == 0) {
-        for (size_t i = 0; i < vec.size() - 1; ++i) {
-            Rcout << vec[i] << ", ";
-        }
-        Rcout << vec[vec.size() - 1] << endl;
-    } else {
-        size_t num_vectors = vec.size() / stride_length;
-        for (size_t i = 0; i < num_vectors; ++i) {
-            Rcout << i << ": " "{";
-            for (size_t j = 0; j < stride_length - 1; ++j) {
-                Rcout << vec[i * stride_length + j] << ", ";
-            }
-            Rcout << vec[(i + 1) * stride_length - 1] << "}" << ", ";
-        }
-        Rcout << endl;
-    }
-}
-
-void printVector(const vector<uint8_t>& vec) {
-    for (size_t i = 0; i < vec.size() - 1; ++i) {
-        Rcout << static_cast<size_t>(vec[i]) << ", ";
-    }
-    Rcout << static_cast<size_t>(vec[vec.size() - 1]) << endl;
-}
-
-void printVector(const vector<bool>& vec) {
-    for (size_t i = 0; i < vec.size() - 1; ++i) {
-        Rcout << vec[i] << ", ";
-    }
-    Rcout << vec[vec.size() - 1] << endl;
 }
 
 // indices: which observations are used to fit, n: the total number of observations

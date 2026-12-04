@@ -81,22 +81,6 @@ getTreeTable <- function(tree_sexp) {
     .Call(`_JumpForests_getTreeTable`, tree_sexp)
 }
 
-df_test <- function(data, response_indices, feature_indices, categorical, unique) {
-    invisible(.Call(`_JumpForests_df_test`, data, response_indices, feature_indices, categorical, unique))
-}
-
-testData <- function(df, response_indices, feature_indices, categorical, unique) {
-    invisible(.Call(`_JumpForests_testData`, df, response_indices, feature_indices, categorical, unique))
-}
-
-testDataMultistate <- function(jump_data, max_response_length, num_states, feature_df, feature_indices, categorical, unique) {
-    invisible(.Call(`_JumpForests_testDataMultistate`, jump_data, max_response_length, num_states, feature_df, feature_indices, categorical, unique))
-}
-
-testUniqueEventTimesThinning <- function(unique_event_times, num_event_times) {
-    .Call(`_JumpForests_testUniqueEventTimesThinning`, unique_event_times, num_event_times)
-}
-
 getMultistateInitialSources <- function(tree_sexp) {
     .Call(`_JumpForests_getMultistateInitialSources`, tree_sexp)
 }
@@ -119,10 +103,6 @@ testForestVIMPTrees <- function(JFForest, feature_name, feature_seed, method, lo
 
 testForestVIMPBaseline <- function(JFForest, loss) {
     .Call(`_JumpForests_testForestVIMPBaseline`, JFForest, loss)
-}
-
-test_omp <- function() {
-    invisible(.Call(`_JumpForests_test_omp`))
 }
 
 getNodeSize <- function(JFTree, x) {

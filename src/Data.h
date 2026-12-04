@@ -59,10 +59,6 @@ struct Data {
   const double* get_y_col_ptr(size_t col) const {
     return y.data() + col * num_obs;
   }
-  // whether survival data have entry (left-truncation) times, given as Surv(entry, time, status)
-  bool hasSurvivalEntryTimes() const {
-    return survival_entry_times;
-  }
   // the entry time of a survival observation (zero without entry times)
   double getSurvivalEntryTime(size_t row) const {
     return survival_entry_times ? y[2 * num_obs + row] : 0;
@@ -140,8 +136,6 @@ struct Data {
   }
   // get the ID based on a feature name
   size_t getFeatureID(const string& variable_name) const;
-
-  vector<bool> computeStateIndicators(const vector<size_t>& response_event_time_ids, const vector<double>& unique_event_times);
 
 private:
   // data

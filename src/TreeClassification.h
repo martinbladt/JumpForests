@@ -14,10 +14,6 @@ public:
     return class_proportions;
   }
 
-  // prediction for classification trees
-  ValueType predict(const vector<double>& x) override {
-    return classes[predictionLeafID(x)];
-  }
   pair<vector<double>, vector<double>> computePredictions();
   pair<vector<double>, vector<double>> computePredictions(const Data& new_data);
 

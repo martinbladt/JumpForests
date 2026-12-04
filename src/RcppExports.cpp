@@ -370,62 +370,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// df_test
-void df_test(DataFrame data, NumericVector response_indices, NumericVector feature_indices, LogicalVector categorical, NumericVector unique);
-RcppExport SEXP _JumpForests_df_test(SEXP dataSEXP, SEXP response_indicesSEXP, SEXP feature_indicesSEXP, SEXP categoricalSEXP, SEXP uniqueSEXP) {
-BEGIN_RCPP
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< DataFrame >::type data(dataSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type response_indices(response_indicesSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type feature_indices(feature_indicesSEXP);
-    Rcpp::traits::input_parameter< LogicalVector >::type categorical(categoricalSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type unique(uniqueSEXP);
-    df_test(data, response_indices, feature_indices, categorical, unique);
-    return R_NilValue;
-END_RCPP
-}
-// testData
-void testData(const DataFrame& df, const NumericVector& response_indices, const NumericVector& feature_indices, const LogicalVector& categorical, const NumericVector& unique);
-RcppExport SEXP _JumpForests_testData(SEXP dfSEXP, SEXP response_indicesSEXP, SEXP feature_indicesSEXP, SEXP categoricalSEXP, SEXP uniqueSEXP) {
-BEGIN_RCPP
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< const DataFrame& >::type df(dfSEXP);
-    Rcpp::traits::input_parameter< const NumericVector& >::type response_indices(response_indicesSEXP);
-    Rcpp::traits::input_parameter< const NumericVector& >::type feature_indices(feature_indicesSEXP);
-    Rcpp::traits::input_parameter< const LogicalVector& >::type categorical(categoricalSEXP);
-    Rcpp::traits::input_parameter< const NumericVector& >::type unique(uniqueSEXP);
-    testData(df, response_indices, feature_indices, categorical, unique);
-    return R_NilValue;
-END_RCPP
-}
-// testDataMultistate
-void testDataMultistate(const List& jump_data, uint8_t max_response_length, uint8_t num_states, DataFrame& feature_df, const NumericVector& feature_indices, const LogicalVector& categorical, const NumericVector& unique);
-RcppExport SEXP _JumpForests_testDataMultistate(SEXP jump_dataSEXP, SEXP max_response_lengthSEXP, SEXP num_statesSEXP, SEXP feature_dfSEXP, SEXP feature_indicesSEXP, SEXP categoricalSEXP, SEXP uniqueSEXP) {
-BEGIN_RCPP
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< const List& >::type jump_data(jump_dataSEXP);
-    Rcpp::traits::input_parameter< uint8_t >::type max_response_length(max_response_lengthSEXP);
-    Rcpp::traits::input_parameter< uint8_t >::type num_states(num_statesSEXP);
-    Rcpp::traits::input_parameter< DataFrame& >::type feature_df(feature_dfSEXP);
-    Rcpp::traits::input_parameter< const NumericVector& >::type feature_indices(feature_indicesSEXP);
-    Rcpp::traits::input_parameter< const LogicalVector& >::type categorical(categoricalSEXP);
-    Rcpp::traits::input_parameter< const NumericVector& >::type unique(uniqueSEXP);
-    testDataMultistate(jump_data, max_response_length, num_states, feature_df, feature_indices, categorical, unique);
-    return R_NilValue;
-END_RCPP
-}
-// testUniqueEventTimesThinning
-List testUniqueEventTimesThinning(const NumericVector& unique_event_times, size_t num_event_times);
-RcppExport SEXP _JumpForests_testUniqueEventTimesThinning(SEXP unique_event_timesSEXP, SEXP num_event_timesSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< const NumericVector& >::type unique_event_times(unique_event_timesSEXP);
-    Rcpp::traits::input_parameter< size_t >::type num_event_times(num_event_timesSEXP);
-    rcpp_result_gen = Rcpp::wrap(testUniqueEventTimesThinning(unique_event_times, num_event_times));
-    return rcpp_result_gen;
-END_RCPP
-}
 // getMultistateInitialSources
 IntegerVector getMultistateInitialSources(SEXP tree_sexp);
 RcppExport SEXP _JumpForests_getMultistateInitialSources(SEXP tree_sexpSEXP) {
@@ -506,15 +450,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// test_omp
-void test_omp();
-RcppExport SEXP _JumpForests_test_omp() {
-BEGIN_RCPP
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    test_omp();
-    return R_NilValue;
-END_RCPP
-}
 // getNodeSize
 int getNodeSize(const List& JFTree, const NumericVector& x);
 RcppExport SEXP _JumpForests_getNodeSize(SEXP JFTreeSEXP, SEXP xSEXP) {
@@ -566,17 +501,12 @@ static const R_CallMethodDef CallEntries[] = {
     {"_JumpForests_JFCppForestVIMPFeature", (DL_FUNC) &_JumpForests_JFCppForestVIMPFeature, 5},
     {"_JumpForests_JFCppForestVIMP", (DL_FUNC) &_JumpForests_JFCppForestVIMP, 4},
     {"_JumpForests_getTreeTable", (DL_FUNC) &_JumpForests_getTreeTable, 1},
-    {"_JumpForests_df_test", (DL_FUNC) &_JumpForests_df_test, 5},
-    {"_JumpForests_testData", (DL_FUNC) &_JumpForests_testData, 5},
-    {"_JumpForests_testDataMultistate", (DL_FUNC) &_JumpForests_testDataMultistate, 7},
-    {"_JumpForests_testUniqueEventTimesThinning", (DL_FUNC) &_JumpForests_testUniqueEventTimesThinning, 2},
     {"_JumpForests_getMultistateInitialSources", (DL_FUNC) &_JumpForests_getMultistateInitialSources, 1},
     {"_JumpForests_testHonestTreePartition", (DL_FUNC) &_JumpForests_testHonestTreePartition, 2},
     {"_JumpForests_testObservationProbabilityCurve", (DL_FUNC) &_JumpForests_testObservationProbabilityCurve, 9},
     {"_JumpForests_testForestObservationCurves", (DL_FUNC) &_JumpForests_testForestObservationCurves, 1},
     {"_JumpForests_testForestVIMPTrees", (DL_FUNC) &_JumpForests_testForestVIMPTrees, 5},
     {"_JumpForests_testForestVIMPBaseline", (DL_FUNC) &_JumpForests_testForestVIMPBaseline, 2},
-    {"_JumpForests_test_omp", (DL_FUNC) &_JumpForests_test_omp, 0},
     {"_JumpForests_getNodeSize", (DL_FUNC) &_JumpForests_getNodeSize, 2},
     {"_JumpForests_JFCppForestLeafVarianceMultistate", (DL_FUNC) &_JumpForests_JFCppForestLeafVarianceMultistate, 7},
     {NULL, NULL, 0}

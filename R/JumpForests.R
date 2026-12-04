@@ -2129,16 +2129,6 @@ preprocess_data <- function(data, categorical_levels = NULL) {
        categorical_levels = new_categorical_levels)
 }
 
-# function for computing the Kaplan-Meier estimator from a Nelson-Aalen estimator
-# na is the Nelson-Aalen estimator, a vector
-km <- function(na) {
-  res <- rep(1, length(na))
-  for (i in 2:length(na)) {
-    res[i] <- res[i - 1] * (1 - (na[i] - na[i - 1]))
-  }
-  res
-}
-
 # function for computing the Aalen-Johansen estimator from a Nelson-Aalen estimator
 # na is the Nelson-Aalen estimator, a list of matrices
 # a0 is the initial value for the AJ estimator (assumed to be the identity if a0 is not supplied)
@@ -2322,39 +2312,6 @@ checked_jf_aalen_johansen <- function(na, caller) {
     }
   }
   probabilities
-}
-
-# function for testing the methods in Data.cpp
-test_data_functions <- function(data, response_indices, feature_indices) {
-  processed_data <- preprocess_data(data)
-  response_indices <- response_indices - 1
-  feature_indices <- feature_indices - 1
-  testData(processed_data$data, response_indices, feature_indices,
-           processed_data$categorical, processed_data$unique_values)
-}
-
-test_data_functions_multistate <- function(jump_data, feature_data, feature_indices) {
-  processed_data <- preprocess_data(feature_data)
-  feature_indices <- feature_indices - 1
-  max_response_length <- max(sapply(jump_data, function(e) length(e$states)))
-  num_states <- length(unique(unlist(lapply(jump_data, '[[', "states"))))
-  testDataMultistate(jump_data, max_response_length, num_states, processed_data$data,
-             feature_indices, processed_data$categorical, processed_data$unique_values)
-}
-
-# rough function to fit a survival tree on the data
-# later we should provide a formula (Times, Indicators) ~ <covariates>
-# to make the function more user friendly and the indices used for
-# choosing the subset of the data should be given as a c (bootstrap,
-# w/wo replacement etc.)
-fit_survival_tree <- function(data, mtry, min_node_size, nsplits,
-                              response_indices, feature_indices,
-                              subset_indices) {
-  stop("fit_survival_tree() is no longer exposed. Use jftree(..., splitrule = 'logrank') instead.")
-}
-
-test_unique_event_times <- function(unique_event_times, num_event_times) {
-  testUniqueEventTimesThinning(unique_event_times, num_event_times)
 }
 
 # Add a print class to the existing list of subject-by-time Nelson--Aalen matrices.

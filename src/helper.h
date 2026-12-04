@@ -47,19 +47,8 @@ vector<size_t> sampleIndices(const vector<size_t>& global_indices, size_t k, boo
 // vector operations
 double vector_sum(const vector<double>& vec);
 
-// flattened matrix operations
-vector<int> columnSums(const vector<int>& matrix, size_t d);
-void cumulativeMatrixSumsNoDelay(vector<size_t>& acc_matrix, const vector<size_t>& matrix, size_t d);
-
 // flattened matrix operations for flattened vectors
 vector<size_t> transpose(const vector<size_t>& matrix, size_t begin, size_t end);
-vector<int> subtractMatrices(const vector<size_t>& matrix1, size_t begin, size_t end, const vector<size_t>& matrix2);
-
-// printing functions
-void printVector(const vector<double>& vec);
-void printVector(const vector<size_t>& vec, size_t stride_length = 0);
-void printVector(const vector<uint8_t>& vec);
-void printVector(const vector<bool>& vec);
 
 // helper functions for forests
 vector<bool> computeOOBIndices(const vector<size_t>& indices, size_t n);

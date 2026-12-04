@@ -29,12 +29,6 @@ public:
   }
 
   // prediction for regression trees
-  ValueType predict(const vector<double>& x) override {
-    return predictValue(x);
-  }
-  double predictValue(const vector<double>& x) {
-    return means[predictionLeafID(x)];
-  }
   double predictValue(size_t observation) {
     return means[predictionLeafID(observation)];
   }

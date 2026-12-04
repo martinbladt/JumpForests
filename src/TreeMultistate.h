@@ -120,10 +120,6 @@ public:
     return init_sources;
   }
 
-  // prediction for multi-state trees
-  ValueType predict(const vector<double>& x) override {
-    return na[predictionLeafID(x)];
-  }
   vector<vector<double>> computeErrorPredictions(const Data& new_data = Data()); // computes only occupation and censoring predictions needed for scoring
 
   // when the censoring Kaplan-Meier estimators have to be populated after fitting
