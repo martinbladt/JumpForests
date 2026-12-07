@@ -55,8 +55,9 @@
 #' @param mtry Number of randomly selected candidate features at each split.
 #'   `NULL` uses `ceiling(sqrt(p))`, where `p` is the number of features.
 #' @param min_node_size Minimum number of observations required in each
-#'   daughter node for a split. `NULL` uses 5 for regression, 1 for
-#'   classification, 15 for survival, and 20 for multi-state models.
+#'   daughter node for a split, at least 1. For honest trees, it counts the
+#'   estimation observations (see `honest`). `NULL` uses 5 for regression, 1
+#'   for classification, 15 for survival, and 20 for multi-state models.
 #' @param max_depth Maximum depth of the tree, where the root has depth zero.
 #'   `NULL` (the default) imposes no depth limit.
 #' @param nsplits Number of randomly sampled candidate thresholds per
@@ -64,9 +65,11 @@
 #'   Defaults to 10; fewer candidates are used if fewer distinct splits exist.
 #' @param honest Whether to split the observations into approximately equal
 #'   sets for choosing splits and estimating leaf predictions. Defaults to
-#'   `FALSE`, which uses the same observations for both tasks. For survival and
-#'   multi-state trees, a split that would leave a leaf without estimation
-#'   observations is not made.
+#'   `FALSE`, which uses the same observations for both tasks. In an honest
+#'   tree, `min_node_size` applies to the estimation observations: a split is
+#'   made only if each daughter keeps at least `min_node_size` estimation
+#'   observations and at least one observation for choosing splits, so every
+#'   leaf estimates from at least `min_node_size` observations.
 #' @param seed Random seed. `NULL` draws a seed using R's current random-number
 #'   state; supply a seed for reproducible fitting.
 #' @param num_event_times Maximum number of times in the prediction grid for
@@ -752,8 +755,9 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #' @param mtry Number of randomly selected candidate features at each split.
 #'   `NULL` uses `ceiling(sqrt(p))`, where `p` is the number of features.
 #' @param min_node_size Minimum number of observations required in each
-#'   daughter node for a split. `NULL` uses 5 for regression, 1 for
-#'   classification, 15 for survival, and 20 for multi-state models.
+#'   daughter node for a split, at least 1. For honest trees, it counts the
+#'   estimation observations (see `honest`). `NULL` uses 5 for regression, 1
+#'   for classification, 15 for survival, and 20 for multi-state models.
 #' @param max_depth Maximum depth allowed for each tree, where the root has
 #'   depth zero. `NULL` (the default) imposes no depth limit.
 #' @param nsplits Number of randomly sampled candidate thresholds per
@@ -764,9 +768,11 @@ jftree.error <- function(tree_list, new_data = NULL, jump_data = NULL, state_wei
 #' @param honest Whether to use separate sets for choosing splits and
 #'   estimating leaf predictions, each approximately half of the tree's
 #'   sample. Defaults to `FALSE`, which uses the same observations for both
-#'   tasks. See `double_bootstrap` for how these sets are sampled. For survival
-#'   and multi-state trees, a split that would leave a leaf without estimation
-#'   observations is not made.
+#'   tasks. See `double_bootstrap` for how these sets are sampled. In an
+#'   honest tree, `min_node_size` applies to the estimation observations,
+#'   counted with their multiplicities in the sample: a split is made only if
+#'   each daughter keeps at least `min_node_size` of them and at least one
+#'   observation for choosing splits.
 #' @param swr Whether to sample with replacement. Defaults to `FALSE`.
 #' @param sample_rate Fraction of observations sampled for each tree, in
 #'   `(0, 1]`. `NULL` uses 0.7 without replacement (`swr = FALSE`) and 1 with

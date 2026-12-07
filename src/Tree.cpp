@@ -210,6 +210,71 @@ bool Tree::generateCategoricalPartitions(
     return false;
 }
 
+bool Tree::admissibleSplit(size_t num_left, size_t num_right, size_t num_holdout_left, size_t num_holdout_right) const {
+    if (!honest) {
+        return num_left >= min_node_size && num_right >= min_node_size;
+    }
+    return num_left > 0 && num_right > 0 && num_holdout_left >= min_node_size && num_holdout_right >= min_node_size;
+}
+
+bool Tree::tooSmallToSplit(size_t node_index) const {
+    if (!honest) {
+        return node_obs[node_index].size() < 2 * static_cast<size_t>(min_node_size);
+    }
+    return node_obs[node_index].size() < 2 || holdout_node_obs[node_index].size() < 2 * static_cast<size_t>(min_node_size);
+}
+
+vector<size_t> Tree::holdoutRightCounts(size_t node_index, size_t feature, const vector<double>& split_points) const {
+    if (!honest) {
+        return {};
+    }
+    // bucket each observation by the number of split points below its value, as for the splitting sample
+    size_t num_split_points = split_points.size();
+    vector<size_t> bucket_counts(num_split_points + 1, 0);
+    for (size_t i : holdout_node_obs[node_index]) {
+        double feature_value = data->get_x(i, feature);
+        size_t bucket = std::isnan(feature_value) ? num_split_points :
+          lower_bound(split_points.begin(), split_points.end(), feature_value) - split_points.begin();
+        ++bucket_counts[bucket];
+    }
+    // an observation in bucket b goes right for every split point below b
+    vector<size_t> right_counts(num_split_points, 0);
+    size_t current_count = 0;
+    for (size_t bucket = num_split_points; bucket > 0; --bucket) {
+        current_count += bucket_counts[bucket];
+        right_counts[bucket - 1] = current_count;
+    }
+    return right_counts;
+}
+
+vector<size_t> Tree::holdoutCategoryCounts(size_t node_index, size_t feature, const vector<double>& feature_values) const {
+    if (!honest) {
+        return {};
+    }
+    vector<size_t> category_counts(feature_values.size(), 0);
+    for (size_t i : holdout_node_obs[node_index]) {
+        double feature_value = data->get_x(i, feature);
+        if (std::isnan(feature_value)) {
+            continue;
+        }
+        auto position = lower_bound(feature_values.begin(), feature_values.end(), feature_value);
+        if (position != feature_values.end() && *position == feature_value) {
+            ++category_counts[position - feature_values.begin()];
+        }
+    }
+    return category_counts;
+}
+
+size_t Tree::holdoutLeftCount(const vector<size_t>& category_counts, uint64_t mask) {
+    size_t count = 0;
+    for (size_t category = 0; category < category_counts.size() && category < 63; ++category) {
+        if ((mask >> category) & 1) {
+            count += category_counts[category];
+        }
+    }
+    return count;
+}
+
 // function to grow a tree
 void Tree::grow() {
   // maybe bootstrap weights should be here if we choose to implement general bootstrap schemes

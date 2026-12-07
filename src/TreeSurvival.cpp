@@ -304,13 +304,16 @@ void SurvivalTree::bestSplitContinuous(size_t node_index, size_t feature, double
     }
 
     computeSurvivalQuantitiesDaughter(node_index, feature, split_points, nsplits_final);
+    vector<size_t> holdout_right = holdoutRightCounts(node_index, feature, split_points);
+    size_t num_holdout = honest ? holdout_node_obs[node_index].size() : 0;
 
     // now determine the best split
     for (size_t i = 0; i < nsplits_final; ++i) {
 
         // if a node is too small, skip the split
         size_t num_obs_left = current_node_obs.size() - num_obs_right[i];
-        if (num_obs_left < min_node_size || num_obs_right[i] < min_node_size) {
+        size_t num_holdout_right = honest ? holdout_right[i] : 0;
+        if (!admissibleSplit(num_obs_left, num_obs_right[i], num_holdout - num_holdout_right, num_holdout_right)) {
             continue;
         }
 
@@ -394,6 +397,8 @@ void SurvivalTree::bestSplitCategorical(size_t node_index, size_t feature, doubl
 
     vector<size_t> num_deaths_left(num_unique_event_times, 0);
     vector<size_t> num_at_risk_left(num_unique_event_times, 0);
+    vector<size_t> holdout_category_counts = holdoutCategoryCounts(node_index, feature, feature_values);
+    size_t num_holdout = honest ? holdout_node_obs[node_index].size() : 0;
 
     // consider each partition (bitmask)
     for (const auto& mask : partition_masks) {
@@ -416,7 +421,8 @@ void SurvivalTree::bestSplitCategorical(size_t node_index, size_t feature, doubl
         }
 
         size_t num_obs_right = current_node_obs.size() - num_obs_left;
-        if (num_obs_left < min_node_size || num_obs_right < min_node_size) {
+        size_t num_holdout_left = holdoutLeftCount(holdout_category_counts, mask);
+        if (!admissibleSplit(num_obs_left, num_obs_right, num_holdout_left, num_holdout - num_holdout_left)) {
             continue;
         }
 
@@ -511,7 +517,7 @@ bool SurvivalTree::createSplit(size_t node_index) {
     const vector<size_t>& current_node_obs = node_obs[node_index];
 
     // if no split is possible, make the node a leaf
-    if (current_node_obs.size() < 2 * min_node_size || depths[node_index] >= max_depth) {
+    if (tooSmallToSplit(node_index) || depths[node_index] >= max_depth) {
         if (store_members) {
             // no leaf curves are computed while growing
         } else if (!honest) {
@@ -590,18 +596,6 @@ bool SurvivalTree::createSplit(size_t node_index) {
                 holdout_right_indices.push_back(i);
             }
         }
-    }
-
-    /*
-      an honest leaf must contain estimation observations (a leaf without them would estimate a zero cumulative hazard).
-      If the selected split empties one holdout daughter, keep the current node as a leaf, as multi-state trees do
-    */
-    if (honest && (holdout_left_indices.empty() || holdout_right_indices.empty())) {
-        if (!store_members) {
-            computeSurvivalQuantities(holdout_node_obs[node_index], num_deaths, num_at_risk);
-        }
-        makeLeaf(node_index);
-        return true;
     }
 
     /*

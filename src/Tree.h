@@ -223,6 +223,24 @@ protected:
                                      unordered_set<uint64_t>& partition_masks,
                                      bool has_missing_values = false);
 
+  /*
+    The node-size rule. Without honesty, both daughters of a split must keep at least min_node_size observations of the
+    splitting sample. An honest leaf estimates from its holdout sample, so there the bound applies to the holdout
+    daughters (counted with bootstrap multiplicities), while the splitting daughters only have to be nonempty
+  */
+  bool admissibleSplit(size_t num_left, size_t num_right, size_t num_holdout_left, size_t num_holdout_right) const;
+  // true if no split of the node can satisfy the node-size rule
+  bool tooSmallToSplit(size_t node_index) const;
+  // numbers of holdout observations in the node to the right of each sorted split point (empty unless honest)
+  vector<size_t> holdoutRightCounts(size_t node_index, size_t feature, const vector<double>& split_points) const;
+  /*
+    numbers of holdout observations in the node with each of the sorted category values of the splitting sample (empty
+    unless honest). Missing and unseen values, which are always sent right, are not counted
+  */
+  vector<size_t> holdoutCategoryCounts(size_t node_index, size_t feature, const vector<double>& feature_values) const;
+  // number of holdout observations sent left by a categorical partition, from the counts above
+  static size_t holdoutLeftCount(const vector<size_t>& category_counts, uint64_t mask);
+
   // protected functions to grow trees
   virtual bool createSplit(size_t node_index) = 0;
 

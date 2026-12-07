@@ -806,6 +806,10 @@ List JFCppTreeMultistate(List jump_data, uint8_t max_response_length, uint8_t nu
   auto positions = make_shared<const MultistatePositions>(*data, grid);
   shared_ptr<const vector<double>> supplied_initial = suppliedInitialDistribution(initial_distribution, data->getNumberOfStates());
 
+  if (min_node_size == 0) {
+    throw runtime_error("The minimal node size must be at least one");
+  }
+
   // check validity of splitrule argument
   vector<string> valid_splitrules = {"logrank", "gehan", "taroneware", "conserve", "approxlogrank", "petoprentice", "flemingharrington"};
   if (find(valid_splitrules.begin(), valid_splitrules.end(), splitrule_cpp) == valid_splitrules.end()) {

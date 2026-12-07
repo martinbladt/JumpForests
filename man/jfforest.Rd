@@ -81,8 +81,9 @@ daughters, is not made.}
 \code{NULL} uses \code{ceiling(sqrt(p))}, where \code{p} is the number of features.}
 
 \item{min_node_size}{Minimum number of observations required in each
-daughter node for a split. \code{NULL} uses 5 for regression, 1 for
-classification, 15 for survival, and 20 for multi-state models.}
+daughter node for a split, at least 1. For honest trees, it counts the
+estimation observations (see \code{honest}). \code{NULL} uses 5 for regression, 1
+for classification, 15 for survival, and 20 for multi-state models.}
 
 \item{max_depth}{Maximum depth allowed for each tree, where the root has
 depth zero. \code{NULL} (the default) imposes no depth limit.}
@@ -97,9 +98,11 @@ classification, and 500 for survival and multi-state models.}
 \item{honest}{Whether to use separate sets for choosing splits and
 estimating leaf predictions, each approximately half of the tree's
 sample. Defaults to \code{FALSE}, which uses the same observations for both
-tasks. See \code{double_bootstrap} for how these sets are sampled. For survival
-and multi-state trees, a split that would leave a leaf without estimation
-observations is not made.}
+tasks. See \code{double_bootstrap} for how these sets are sampled. In an
+honest tree, \code{min_node_size} applies to the estimation observations,
+counted with their multiplicities in the sample: a split is made only if
+each daughter keeps at least \code{min_node_size} of them and at least one
+observation for choosing splits.}
 
 \item{swr}{Whether to sample with replacement. Defaults to \code{FALSE}.}
 

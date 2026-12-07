@@ -1087,11 +1087,15 @@ void RegressionTree::bestSplitContinuous(
     right_responses.reserve(num_obs_parent);
   }
 
+  vector<size_t> holdout_right = holdoutRightCounts(node_index, feature, split_points);
+  size_t num_holdout = honest ? holdout_node_obs[node_index].size() : 0;
+
   // now find the best split
   for (size_t s = 0; s < nsplits_final; ++s) {
     // if one of the daughter nodes are too small, skip the computation for that split
     size_t num_obs_left = num_obs_parent - num_obs_right[s];
-    if (num_obs_right[s] < min_node_size || num_obs_left < min_node_size) {
+    size_t num_holdout_right = honest ? holdout_right[s] : 0;
+    if (!admissibleSplit(num_obs_left, num_obs_right[s], num_holdout - num_holdout_right, num_holdout_right)) {
       continue;
     }
 
@@ -1175,6 +1179,8 @@ void RegressionTree::bestSplitCategorical(size_t node_index, size_t feature, lon
     left_responses.reserve(current_node_obs.size());
     right_responses.reserve(current_node_obs.size());
   }
+  vector<size_t> holdout_category_counts = holdoutCategoryCounts(node_index, feature, feature_values);
+  size_t num_holdout = honest ? holdout_node_obs[node_index].size() : 0;
 
   // consider each partition (bitmask)
   for (const auto& mask : partition_masks) {
@@ -1206,8 +1212,9 @@ void RegressionTree::bestSplitCategorical(size_t node_index, size_t feature, lon
         }
     }
     size_t n_right = current_node_obs.size() - n_left;
+    size_t num_holdout_left = holdoutLeftCount(holdout_category_counts, mask);
 
-    if (n_left < min_node_size || n_right < min_node_size) {
+    if (!admissibleSplit(n_left, n_right, num_holdout_left, num_holdout - num_holdout_left)) {
         continue;
     }
 
@@ -1293,12 +1300,14 @@ bool RegressionTree::createSplit(size_t node_index) {
     sum_node[node_index] = parent_sum;
 
     // if no split is possible, make the node a leaf
-    if (current_node_obs.size() < 2 * min_node_size || depths[node_index] >= max_depth) {
+    if (tooSmallToSplit(node_index) || depths[node_index] >= max_depth) {
         if (!honest) {
             means.push_back(parent_sum / (double) node_sizes[node_index]);  // for dishonest trees, we may simply reuse the computed sum
         } else {
             const vector<size_t>& holdout_obs = holdout_node_obs[node_index];
             if (holdout_obs.empty()) {
+                // only the root of a tree with an empty holdout sample lacks holdout observations, it then uses its own
+                // (growing) mean; the node-size rule keeps holdout observations in every daughter
                 means.push_back(parent_sum / (double) node_sizes[node_index]);
             } else {
                 means.push_back(computeSum(holdout_obs) / (double) holdout_obs.size());  // for honest trees, compute the mean from scratch for the holdout indices
@@ -1369,6 +1378,7 @@ bool RegressionTree::createSplit(size_t node_index) {
         } else {
           const vector<size_t>& holdout_obs = holdout_node_obs[node_index];
           if (holdout_obs.empty()) {
+            // as above, only possible at the root of a tree with an empty holdout sample
             means.push_back(parent_sum / (double) node_sizes[node_index]);
           } else {
             means.push_back(computeSum(holdout_obs) / (double) holdout_obs.size()); // for honest trees, use the holdout set for computing the mean

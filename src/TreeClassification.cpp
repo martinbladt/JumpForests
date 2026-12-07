@@ -169,13 +169,16 @@ void ClassificationTree::bestSplitContinuous(size_t node_index, size_t feature, 
   vector<double> class_prop_left(num_classes, 0);
   vector<double> class_prop_right(num_classes, 0);
   const vector<double>& class_counts_parent = class_counts_node[node_index];
+  vector<size_t> holdout_right = holdoutRightCounts(node_index, feature, split_points);
+  size_t num_holdout = honest ? holdout_node_obs[node_index].size() : 0;
 
   // now find the best split
   for (size_t s = 0; s < nsplits_final; ++s) {
     size_t index = s * num_classes;
     // if one of the daughter nodes are too small, skip the computation for that split
     size_t num_obs_left = num_obs_parent - num_obs_right[s];
-    if (num_obs_right[s] < min_node_size || num_obs_left < min_node_size) {
+    size_t num_holdout_right = honest ? holdout_right[s] : 0;
+    if (!admissibleSplit(num_obs_left, num_obs_right[s], num_holdout - num_holdout_right, num_holdout_right)) {
       continue;
     }
 
@@ -241,6 +244,8 @@ void ClassificationTree::bestSplitCategorical(size_t node_index, size_t feature,
   vector<double> class_counts_right(num_classes, 0);
   vector<double> class_prop_left(num_classes, 0);
   vector<double> class_prop_right(num_classes, 0);
+  vector<size_t> holdout_category_counts = holdoutCategoryCounts(node_index, feature, feature_values);
+  size_t num_holdout = honest ? holdout_node_obs[node_index].size() : 0;
 
   // consider each partition (bitmask)
   for (const auto& mask : partition_masks) {
@@ -257,8 +262,9 @@ void ClassificationTree::bestSplitCategorical(size_t node_index, size_t feature,
     }
 
     size_t n_right = current_node_obs.size() - n_left;
+    size_t num_holdout_left = holdoutLeftCount(holdout_category_counts, mask);
 
-    if (n_left < min_node_size || n_right < min_node_size) {
+    if (!admissibleSplit(n_left, n_right, num_holdout_left, num_holdout - num_holdout_left)) {
         continue;
     }
 
@@ -318,7 +324,7 @@ bool ClassificationTree::createSplit(size_t node_index) {
     }
 
     // if no split is possible, make the node a leaf
-    if (current_node_obs.size() < 2 * min_node_size || depths[node_index] >= max_depth) {
+    if (tooSmallToSplit(node_index) || depths[node_index] >= max_depth) {
       if (!honest) {
         // for dishonest trees, use the earlier computed class counts
         pair<double, vector<double>> predictions = computePredictedClass(class_counts_node[node_index], node_sizes[node_index]);
@@ -328,7 +334,8 @@ bool ClassificationTree::createSplit(size_t node_index) {
         // for honest trees, we have to compute the class counts for the holdout observations
         const vector<size_t>& holdout_obs = holdout_node_obs[node_index];
         if (holdout_obs.empty()) {
-          // if we have no holdout observations, use the predicted class and class probabilities from the parent node
+          // only the root of a tree with an empty holdout sample lacks holdout observations, it then uses its own
+          // (growing) class counts; the node-size rule keeps holdout observations in every daughter
           pair<double, vector<double>> predictions = computePredictedClass(class_counts_node[node_index], node_sizes[node_index]);
           classes.push_back(predictions.first);
           class_proportions.push_back(predictions.second);
@@ -384,7 +391,8 @@ bool ClassificationTree::createSplit(size_t node_index) {
         // for honest trees, we have to compute the class counts for the holdout observations
         const vector<size_t>& holdout_obs = holdout_node_obs[node_index];
         if (holdout_obs.empty()) {
-          // if we have no holdout observations, use the predicted class and class probabilities from the parent node
+          // only the root of a tree with an empty holdout sample lacks holdout observations, it then uses its own
+          // (growing) class counts; the node-size rule keeps holdout observations in every daughter
           pair<double, vector<double>> predictions = computePredictedClass(class_counts_node[node_index], node_sizes[node_index]);
           classes.push_back(predictions.first);
           class_proportions.push_back(predictions.second);
