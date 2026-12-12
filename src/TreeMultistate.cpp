@@ -979,6 +979,16 @@ void MultistateTree::computeCensoringKMLazy() {
     if (censoring_km_ready) {
         return;
     }
+    computeCensoringCurves();
+
+    // once the leaf estimators exist, neither the bootstrap indices nor the training positions are needed again
+    vector<uint32_t>().swap(censoring_indices);
+    vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
+    positions.reset();
+}
+
+// the leaf curves of an estimator-aggregation tree from its retained estimation sample, which is kept
+void MultistateTree::computeCensoringCurves() {
     if (censoring_indices.empty()) {
         throw runtime_error("Cannot compute multi-state censoring from an empty estimation sample");
     }
@@ -995,12 +1005,26 @@ void MultistateTree::computeCensoringKMLazy() {
             computeCensoringKMExternal(leaf_groups[node_id], node_id);
         }
     }
-
-    // once the leaf estimators exist, neither the bootstrap indices nor the training positions are needed again
-    vector<uint32_t>().swap(censoring_indices);
-    vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
-    positions.reset();
     censoring_km_ready = true;
+}
+
+bool MultistateTree::ensureObservationCurves() {
+    if (censoring_km_ready) {
+        return false;
+    }
+    if (store_members) {
+        computeLeafCurvesLazy();
+    } else {
+        // the curves were never computed, so the estimation sample and the positions are still there
+        computeCensoringCurves();
+    }
+    return true;
+}
+
+void MultistateTree::releaseObservationCurves() {
+    vector<vector<double>>().swap(KM_censoring_full);
+    vector<vector<double>>().swap(KM_censoring);
+    censoring_km_ready = false;
 }
 
 /*
@@ -1010,6 +1034,11 @@ void MultistateTree::computeCensoringKMLazy() {
   ancestor with such entries, whose estimation sample is the range of that node, exactly as while growing
 */
 void MultistateTree::computeLeafEstimatorsLazy() {
+    computeLeafHazardsLazy();
+    computeLeafCurvesLazy();
+}
+
+void MultistateTree::computeLeafHazardsLazy() {
     if (!store_members || leaf_estimators_ready) {
         return;
     }
@@ -1017,13 +1046,39 @@ void MultistateTree::computeLeafEstimatorsLazy() {
         throw runtime_error("Internal error: the leaf memberships have lost their training data");
     }
     na.assign(num_nodes, vector<double>());
-    KM_censoring_full.assign(num_nodes, vector<double>());
     num_jumps.assign(num_unique_event_times * dim, 0);
     num_at_risk.assign(num_unique_event_times * num_states, 0);
     num_censored.assign(num_unique_event_times * num_states, 0);
     if (response_data->has_delayed_entry) {
         num_entered.assign(num_unique_event_times * num_states, 0);
     }
+
+    vector<size_t> indices;
+    for (size_t node = 0; node < num_nodes; ++node) {
+        if (left_daughters[node] != 0) {
+            continue;
+        }
+        indices.assign(members.begin() + member_begin[node], members.begin() + member_end[node]);
+        computeMultistateQuantities(indices, num_jumps, num_at_risk);
+        na[node] = leafNA();
+    }
+
+    vector<size_t>().swap(num_jumps);
+    vector<size_t>().swap(num_at_risk);
+    vector<size_t>().swap(num_censored);
+    vector<size_t>().swap(num_entered);
+    leaf_estimators_ready = true;
+}
+
+// the curve of a leaf depends only on its estimation sample, so it does not matter whether the hazards exist
+void MultistateTree::computeLeafCurvesLazy() {
+    if (!store_members || censoring_km_ready) {
+        return;
+    }
+    if (response_data == nullptr || positions == nullptr) {
+        throw runtime_error("Internal error: the leaf memberships have lost their training data");
+    }
+    KM_censoring_full.assign(num_nodes, vector<double>());
 
     const bool left_truncated = data->isLeftTruncated();
     map<uint32_t, shared_ptr<const vector<double>>> ancestor_curves;
@@ -1033,8 +1088,6 @@ void MultistateTree::computeLeafEstimatorsLazy() {
             continue;
         }
         indices.assign(members.begin() + member_begin[node], members.begin() + member_end[node]);
-        computeMultistateQuantities(indices, num_jumps, num_at_risk);
-        na[node] = leafNA();
 
         bool has_zero_entries = false;
         vector<double> curve = observationProbabilityCurve(indices, has_zero_entries);
@@ -1054,12 +1107,6 @@ void MultistateTree::computeLeafEstimatorsLazy() {
         }
         KM_censoring_full[node] = std::move(curve);
     }
-
-    vector<size_t>().swap(num_jumps);
-    vector<size_t>().swap(num_at_risk);
-    vector<size_t>().swap(num_censored);
-    vector<size_t>().swap(num_entered);
-    leaf_estimators_ready = true;
     censoring_km_ready = true;
 }
 

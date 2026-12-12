@@ -52,8 +52,13 @@ public:
     from the leaf memberships on request and released afterwards, which returns the forest to its compact form (both do
     nothing for estimator aggregation)
   */
-  void prepareLeafEstimators();
+  void prepareLeafEstimators(bool with_curves = true);
   void releaseLeafEstimators();
+  /*
+    whether some tree has observation-probability curves (see observationCurvesAvailable in JumpForests.cpp), found
+    while the importance caches its values, so that a forest without stored curves need not compute them all at once
+  */
+  bool vimpObservationCurvesAvailable();
   // VIMP functions
   double computeVIMPPermute(size_t feature, int feature_seed, const string& error_type,
                             const vector<double>& state_weights);
@@ -126,6 +131,7 @@ private:
   vector<size_t> vimp_first_endpoint_event_ids;               // id for the first scoring time at or after the endpoint (length = n)
   vector<size_t> vimp_entry_event_ids;                        // id for the first scoring time at or after entry (length = n)
   vector<unsigned char> vimp_tree_scorable;                   // zero for a tree without usable leaf curves (left truncation)
+  vector<unsigned char> vimp_tree_curves_available;           // MultistateTree::observationCurvesAvailable of every tree
   vector<vector<size_t>> vimp_oob_indices;                    // original observation IDs
   vector<vector<size_t>> vimp_oob_leaf_ids;                   // original terminal node IDs
   vector<vector<bool>> vimp_tree_uses_feature;                // whether a feature appears in an internal split (for skipping unnecessary paths)

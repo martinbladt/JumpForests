@@ -147,6 +147,8 @@ public:
   }
   void computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index);
   void computeCensoringKMLazy();
+  // the leaf curves of an estimator-aggregation tree from its retained estimation sample, which is kept
+  void computeCensoringCurves();
   // the observation-probability curve of an estimation sample on the censoring grid (see the definition)
   vector<double> observationProbabilityCurve(const vector<size_t>& indices, bool& has_zero_entries) const;
   /*
@@ -155,8 +157,20 @@ public:
     computed from the memberships on request; they equal those an estimator-aggregation tree computes while growing
   */
   void computeLeafEstimatorsLazy();
+  // component aggregation: the two halves of computeLeafEstimatorsLazy, the leaf Nelson--Aalen estimators and the curves
+  void computeLeafHazardsLazy();
+  void computeLeafCurvesLazy();
   // frees the leaf curves computed by computeLeafEstimatorsLazy (component aggregation only)
   void releaseLeafEstimators();
+  /*
+    the leaf observation-probability curves for the tree-by-tree variable importance, which needs them only while it
+    caches the values it uses. A tree which does not hold them (save_predictions = FALSE or component aggregation)
+    computes them from its estimation sample without releasing that sample, and returns true: the caller frees them
+    with releaseObservationCurves, so that a forest holds the curves of only one tree per thread at a time. A tree
+    holding them (computed while growing or by computeCensoringKMLazy) returns false and keeps them
+  */
+  bool ensureObservationCurves();
+  void releaseObservationCurves();
   // whether the observation-probability curves can be estimated: some estimation observation enters at time zero
   bool observationCurvesAvailable() const;
 private:
@@ -186,7 +200,7 @@ private:
   vector<uint32_t> censoring_indices;                   // compact estimation sample retained for lazy forest censoring
   bool forest_tree;                                     // forest predictions route rows and do not retain one leaf ID per row
   bool censoring_km_ready = false;                      // prevents an empty retained sample from looking like completed work
-  bool leaf_estimators_ready = false;                   // component aggregation: the leaf curves have been computed
+  bool leaf_estimators_ready = false;                   // component aggregation: the leaf Nelson--Aalen estimators exist
 
   // source-state-specific exponents for the Fleming--Harrington splitting rule
   shared_ptr<const vector<double>> fh_weights_a;

@@ -38,14 +38,21 @@ public:
   */
   void computeErrorPredictions(const Data* new_data, bool compute_censoring, const SurvivalErrorBlockConsumer& consume);
   /*
-    component aggregation: the leaf curves needed by the tree-by-tree variable importance are computed from the leaf
-    memberships on request and released afterwards (both do nothing for estimator aggregation)
+    component aggregation: the leaf estimators needed by the tree-by-tree variable importance are computed from the leaf
+    memberships on request and released afterwards (both do nothing for estimator aggregation). Without with_curves only
+    the cumulative hazards are computed: the importance computes the curves tree by tree (prepareVIMPObservationCurves)
   */
-  void prepareLeafEstimators();
+  void prepareLeafEstimators(bool with_curves = true);
   void releaseLeafEstimators();
   // VIMP functions
   double computeVIMPPermute(size_t feature, int feature_seed, string error_type);
   double computeVIMPRandom(size_t feature, int feature_seed, string error_type);
+  /*
+    whether the Brier and Kullback-Leibler importance can be computed (see survivalScoresAvailable in JumpForests.cpp),
+    found while the importance caches the values of the leaf censoring curves it uses, so that a forest without stored
+    curves need not compute them all at once
+  */
+  bool vimpScoresAvailable();
 
 private:
   bool save_predictions;
@@ -99,7 +106,18 @@ private:
   vector<double> vimp_event_times;
   vector<size_t> vimp_censoring_time_ids;
   LeaveOneTreeOutCurves vimp_loo;               // H of the OOB observations summed over their OOB trees (probability scores)
+  /*
+    the values of the leaf censoring curves used by the probability scores (see prepareVIMPObservationCurves), per tree:
+    the cache id of the original leaf of every OOB observation, H at the score times vimp_event_times of those leaves,
+    and H(T-) of every OOB observation in its original leaf
+  */
+  vector<vector<size_t>> vimp_leaf_cache_rows;
+  vector<vector<vector<double>>> vimp_leaf_h;
+  vector<vector<double>> vimp_endpoint_h;
+  vector<unsigned char> vimp_tree_curves_available; // SurvivalTree::censoringCurvesAvailable of every tree
+  bool vimp_curves_ready = false;
   void prepareVIMPStructure();
+  void prepareVIMPObservationCurves();
   const vector<double>& prepareVIMPBaseline(string error_type);
 };
 

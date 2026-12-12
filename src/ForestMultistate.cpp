@@ -683,6 +683,7 @@ void MultistateForest::clearVIMPCache() {
     vimp_first_endpoint_event_ids.clear();
     vimp_entry_event_ids.clear();
     vimp_tree_scorable.clear();
+    vimp_tree_curves_available.clear();
     vimp_oob_indices.clear();
     vimp_oob_leaf_ids.clear();
     vimp_tree_uses_feature.clear();
@@ -762,15 +763,24 @@ void MultistateForest::prepareVIMPCache() {
     }
     const bool left_truncated = data->isLeftTruncated();
     vimp_tree_scorable.assign(ntrees, 1);
+    vimp_tree_curves_available.assign(ntrees, 0);
 
     const size_t no_leaf_cache_id = numeric_limits<size_t>::max();
     vector<string> cache_errors(ntrees);
     #pragma omp parallel for schedule(dynamic) num_threads(this->nworkers)
     for (size_t j = 0; j < ntrees; ++j) {
+      MultistateTree* tree = static_cast<MultistateTree*>(trees[j].get());
+      /*
+        the leaf curves on the full censoring grid are needed only here, at the score times of the original leaves and
+        at the endpoints of the OOB observations. A tree without stored curves computes them now and frees them at the
+        end of its iteration, so at most one tree per thread holds them
+      */
+      bool transient_curves = false;
       try {
+        transient_curves = tree->ensureObservationCurves();
+        vimp_tree_curves_available[j] = tree->observationCurvesAvailable();
         // fetch tree and initialise pointers (caches) to the different VIMP-related quantities for the
         // tree such as estimators and tree info
-        MultistateTree* tree = static_cast<MultistateTree*>(trees[j].get());
         const vector<vector<double>>& tree_na = tree->getNA();
         const vector<vector<double>>& tree_init = tree->getInitDist();
         vector<size_t>& leaf_cache_ids = vimp_leaf_cache_ids[j];
@@ -850,6 +860,9 @@ void MultistateForest::prepareVIMPCache() {
         }
       } catch (const std::exception& error) {
         cache_errors[j] = error.what();
+      }
+      if (transient_curves) {
+          tree->releaseObservationCurves();
       }
     }
 
@@ -1007,13 +1020,25 @@ void MultistateForest::prepareVIMPComputation(size_t feature, const string& erro
     if (num_unique_event_times <= 1) {
         throw runtime_error("Cannot compute multi-state VIMP without observed event times");
     }
+    // the leaf curves are computed tree by tree in prepareVIMPCache when the trees do not hold them
     if (component_aggregation) {
-        prepareLeafEstimators();
-    } else if (!save_predictions) {
-        computePredictionsCensoring();
+        prepareLeafEstimators(false);
     }
     prepareVIMPCache();
     prepareVIMPBaseline(error_type, state_weights);
+}
+
+bool MultistateForest::vimpObservationCurvesAvailable() {
+    if (component_aggregation) {
+        prepareLeafEstimators(false);
+    }
+    prepareVIMPCache();
+    for (unsigned char available : vimp_tree_curves_available) {
+        if (available) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // computes VIMP contribution for a single tree (tree_id) given the predicted VIMP leafs and the baseline values
@@ -1713,7 +1738,7 @@ void MultistateForest::computeComponentErrorPredictions(const Data& new_data, co
     }
 }
 
-void MultistateForest::prepareLeafEstimators() {
+void MultistateForest::prepareLeafEstimators(bool with_curves) {
     if (!component_aggregation) {
         return;
     }
@@ -1721,7 +1746,12 @@ void MultistateForest::prepareLeafEstimators() {
     #pragma omp parallel for schedule(dynamic) num_threads(this->nworkers)
     for (size_t j = 0; j < ntrees; ++j) {
       try {
-        static_cast<MultistateTree*>(trees[j].get())->computeLeafEstimatorsLazy();
+        MultistateTree* tree = static_cast<MultistateTree*>(trees[j].get());
+        if (with_curves) {
+            tree->computeLeafEstimatorsLazy();
+        } else {
+            tree->computeLeafHazardsLazy();
+        }
       } catch (const std::exception& error) {
         tree_errors[j] = error.what();
       }

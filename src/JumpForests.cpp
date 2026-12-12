@@ -2421,12 +2421,12 @@ static double forestVIMPFeature(const List& JFForest, CharacterVector feature_na
       throw runtime_error("Invalid loss function, please choose between 'brier', 'concordance', or 'kl'");
     }
 
-    // the probability scores of left-truncated data need the probabilities of being under observation
+    /*
+      the probability scores of left-truncated data need the probabilities of being under observation, which is
+      decided while the importance cache is built (it holds one tree's curves at a time)
+    */
     if (loss_cpp != "concordance" && forest->getData()->isLeftTruncated()) {
-      if (!forest->predictionsSaved()) {
-        forest->computePredictionsCensoring();
-      }
-      ensureSurvivalScoresAvailable(survivalScoresAvailable(*forest->getData(), *forest), "Variable importance measures");
+      ensureSurvivalScoresAvailable(forest->vimpScoresAvailable(), "Variable importance measures");
     }
     
     if (method_cpp == "permute") {
@@ -2440,10 +2440,8 @@ static double forestVIMPFeature(const List& JFForest, CharacterVector feature_na
   if (type == "Multi-state") {
     MultistateForest* forest = ((XPtr<MultistateForest>) JFForest["Forest"]).get();
     ensureObservationProbabilitiesEstimable(*forest->getData(), "Variable importance measures");
-    if (!forest->predictionsSaved()) {
-      forest->computePredictionsCensoring();
-    }
-    ensureObservationCurvesAvailable(observationCurvesAvailable(*forest), "Variable importance measures");
+    // decided while the importance cache is built, which holds one tree's curves at a time
+    ensureObservationCurvesAvailable(forest->vimpObservationCurvesAvailable(), "Variable importance measures");
     size_t feature = forest->getData()->getFeatureID(feature_name_cpp);
     if (loss_cpp == "default") {
       loss_cpp = "brier";

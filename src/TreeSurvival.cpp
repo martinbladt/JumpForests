@@ -762,6 +762,14 @@ void SurvivalTree::computeCensoringKMLazy() {
     if (censoring_km_ready) {
         return;
     }
+    computeCensoringCurves();
+    // once the leaf estimators exist, neither the estimation sample nor the left-truncation positions are needed again
+    vector<size_t>().swap(censoring_indices);
+    entry_positions.reset();
+    vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
+}
+
+void SurvivalTree::computeCensoringCurves() {
     KM_censoring.assign(num_nodes, vector<double>());
     KM_censoring_full.assign(num_nodes, vector<double>());
 
@@ -775,11 +783,26 @@ void SurvivalTree::computeCensoringKMLazy() {
             computeCensoringKMExternal(leaf_groups[node_id], node_id);
         }
     }
-    // once the leaf estimators exist, neither the estimation sample nor the left-truncation positions are needed again
-    vector<size_t>().swap(censoring_indices);
-    entry_positions.reset();
-    vector<shared_ptr<const vector<double>>>().swap(inherited_observation_curves);
     censoring_km_ready = true;
+}
+
+bool SurvivalTree::ensureObservationCurves() {
+    if (censoring_km_ready) {
+        return false;
+    }
+    if (store_members) {
+        computeLeafCurvesLazy();
+    } else {
+        // the curves were never computed, so the estimation sample and the positions are still there
+        computeCensoringCurves();
+    }
+    return true;
+}
+
+void SurvivalTree::releaseObservationCurves() {
+    vector<vector<double>>().swap(KM_censoring);
+    vector<vector<double>>().swap(KM_censoring_full);
+    censoring_km_ready = false;
 }
 
 /*
@@ -789,6 +812,11 @@ void SurvivalTree::computeCensoringKMLazy() {
   with such entries, whose estimation sample is the range of that node, exactly as while growing
 */
 void SurvivalTree::computeLeafEstimatorsLazy() {
+    computeLeafHazardsLazy();
+    computeLeafCurvesLazy();
+}
+
+void SurvivalTree::computeLeafHazardsLazy() {
     if (!store_members || leaf_estimators_ready) {
         return;
     }
@@ -797,11 +825,8 @@ void SurvivalTree::computeLeafEstimatorsLazy() {
     }
     chf.assign(num_nodes, vector<double>());
     chf_outcomes.assign(num_nodes, 0);
-    KM_censoring.assign(num_nodes, vector<double>());
-    KM_censoring_full.assign(num_nodes, vector<double>());
     vector<vector<double>>().swap(survival_probabilities);
 
-    map<uint32_t, shared_ptr<const vector<double>>> ancestor_curves;
     vector<size_t> indices;
     for (size_t node = 0; node < num_nodes; ++node) {
         if (left_daughters[node] != 0) {
@@ -810,6 +835,33 @@ void SurvivalTree::computeLeafEstimatorsLazy() {
         indices.assign(members.begin() + member_begin[node], members.begin() + member_end[node]);
         computeSurvivalQuantities(indices, num_deaths, num_at_risk);
         leafChf(chf[node], chf_outcomes[node]);
+    }
+
+    vector<size_t>().swap(num_deaths);
+    vector<size_t>().swap(num_at_risk);
+    vector<size_t>().swap(num_removed);
+    vector<size_t>().swap(num_entered);
+    leaf_estimators_ready = true;
+}
+
+// the curve of a leaf depends only on its estimation sample, so it does not matter whether the hazards exist
+void SurvivalTree::computeLeafCurvesLazy() {
+    if (!store_members || censoring_km_ready) {
+        return;
+    }
+    if (removal_time_ids == nullptr || (delayed_entry && entry_positions == nullptr)) {
+        throw runtime_error("Internal error: the leaf memberships have lost their training data");
+    }
+    KM_censoring.assign(num_nodes, vector<double>());
+    KM_censoring_full.assign(num_nodes, vector<double>());
+
+    map<uint32_t, shared_ptr<const vector<double>>> ancestor_curves;
+    vector<size_t> indices;
+    for (size_t node = 0; node < num_nodes; ++node) {
+        if (left_daughters[node] != 0) {
+            continue;
+        }
+        indices.assign(members.begin() + member_begin[node], members.begin() + member_end[node]);
 
         vector<double> curve;
         if (!delayed_entry) {
@@ -841,12 +893,6 @@ void SurvivalTree::computeLeafEstimatorsLazy() {
         KM_censoring[node] = selectCensoringAtTimes(curve, *censoring_times, *unique_event_times, 1);
         KM_censoring_full[node] = std::move(curve);
     }
-
-    vector<size_t>().swap(num_deaths);
-    vector<size_t>().swap(num_at_risk);
-    vector<size_t>().swap(num_removed);
-    vector<size_t>().swap(num_entered);
-    leaf_estimators_ready = true;
     censoring_km_ready = true;
 }
 

@@ -143,6 +143,8 @@ public:
   void computeErrorPredictions(const Data* new_data, bool compute_censoring, const SurvivalErrorBlockConsumer& consume);
   void computeCensoringKMExternal(const vector<size_t>& indices, size_t node_index);
   void computeCensoringKMLazy();
+  // the leaf curves of an estimator-aggregation tree from its retained estimation sample, which is kept
+  void computeCensoringCurves();
   void prepareSurvivalProbabilities();
   /*
     component aggregation: a forest tree keeps its leaf memberships (see Tree) instead of leaf curves. The leaf
@@ -150,8 +152,20 @@ public:
     memberships on request; they equal those an estimator-aggregation tree computes while growing
   */
   void computeLeafEstimatorsLazy();
+  // component aggregation: the two halves of computeLeafEstimatorsLazy, the leaf cumulative hazards and the curves
+  void computeLeafHazardsLazy();
+  void computeLeafCurvesLazy();
   // frees the leaf curves computed by computeLeafEstimatorsLazy (component aggregation only)
   void releaseLeafEstimators();
+  /*
+    the leaf censoring curves for the tree-by-tree variable importance, which needs them only while it caches the
+    values it uses. A tree which does not hold them (save_predictions = FALSE or component aggregation) computes them
+    from its estimation sample without releasing that sample, and returns true: the caller frees them with
+    releaseObservationCurves, so that a forest holds the curves of only one tree per thread at a time. A tree holding
+    them (computed while growing or by computeCensoringKMLazy) returns false and keeps them
+  */
+  bool ensureObservationCurves();
+  void releaseObservationCurves();
 private:
   // quantities of interest to survival trees
   shared_ptr<vector<double>> unique_event_times;
@@ -168,7 +182,7 @@ private:
   vector<vector<double>> KM_censoring_full; // the Kaplan-Meier estimate at the censoring_times for the censoring distribution
   vector<size_t> censoring_indices;         // estimation sample retained when censoring estimators are computed lazily
   bool censoring_km_ready = false;          // the leaf censoring curves exist (computed while growing or lazily)
-  bool leaf_estimators_ready = false;       // component aggregation: the leaf curves have been computed
+  bool leaf_estimators_ready = false;       // component aggregation: the leaf cumulative hazards exist
   /*
     left truncation only: the positions of the data on the grids (shared by a forest), needed while growing and until
     the leaf curves exist, and the observation-probability curves of the nearest ancestors with entries at time zero
