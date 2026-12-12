@@ -34,12 +34,14 @@ vector<double> eventTimesAtIDs(const vector<double>& event_times, const vector<s
 /*
   the integrated Brier or Kullback-Leibler score of the OOB observations of a tree. With left truncation (entry_times
   given), the censoring curves are the estimated probabilities of being under observation, and an observation has no
-  weight at the times before its entry
+  weight at the times before its entry. The weights use the leave-one-tree-out average loo of the observation's
+  censoring curves (see LeaveOneTreeOutCurves in helper.h), given the value in its original leaf of this tree
+  (censoring_leaf_ids), so they do not depend on the leaves the observations are predicted from
 */
 double computeVIMPProbabilityLoss(const SurvivalTree& tree, const vector<size_t>& prediction_leaf_ids, const vector<size_t>& censoring_leaf_ids, 
                                   const vector<size_t>& observation_ids, const double* times, const double* ind, const vector<double>& score_times,
                                   const vector<size_t>& score_time_ids, const vector<size_t>& censoring_time_ids, string error_type,
-                                  const Data* entry_data = nullptr) {
+                                  const LeaveOneTreeOutCurves& loo, const Data* entry_data = nullptr) {
     size_t num_obs = observation_ids.size();
     size_t num_score_times = score_times.size();
     const vector<double>& censoring_times = tree.getCensoringTimes();
@@ -61,6 +63,10 @@ double computeVIMPProbabilityLoss(const SurvivalTree& tree, const vector<size_t>
         if (event_it != censoring_times.begin()) {
             censoring_before_event = censoring[static_cast<size_t>(distance(censoring_times.begin(), event_it) - 1)];
         }
+        // the endpoint value H(T-) is only used after an observed event
+        if (indicator == 1) {
+            censoring_before_event = loo.leaveOutEndpoint(obs_id, censoring_before_event);
+        }
 
         const double entry_time = entry_data == nullptr ? 0 : entry_data->getSurvivalEntryTime(obs_id);
         for (size_t t = 0; t < num_score_times; ++t) {
@@ -75,6 +81,7 @@ double computeVIMPProbabilityLoss(const SurvivalTree& tree, const vector<size_t>
             } else if (time > score_times[t]) {
                 size_t censoring_time_id = censoring_time_ids[t];
                 double censoring_at_time = censoring_time_id == censoring_times.size() ? 1 : censoring[censoring_time_id];
+                censoring_at_time = loo.leaveOut(obs_id, t, censoring_at_time);
                 if (censoring_at_time > 0) {
                     weight = 1 / (num_obs * censoring_at_time);
                 }
@@ -250,6 +257,7 @@ void SurvivalForest::grow() {
 }
 
 void SurvivalForest::clearVIMPCache() {
+    vimp_loo.clear();
     vimp_oob_indices.clear();
     vimp_leaf_ids.clear();
     vimp_tree_uses_feature.clear();
@@ -566,6 +574,54 @@ const vector<double>& SurvivalForest::prepareVIMPBaseline(string error_type) {
     const bool left_truncated = data->isLeftTruncated();
     const Data* entry_data = left_truncated ? data.get() : nullptr;
 
+    /*
+      leave-one-tree-out censoring curves (see LeaveOneTreeOutCurves in helper.h), shared by the Brier and
+      Kullback-Leibler scores: an OOB observation is under observation at the score times from its entry until before
+      its endpoint, and after an observed event it is weighted by H(T-). The trees are added one at a time; within a
+      tree the OOB observations differ
+    */
+    if (!use_concordance && vimp_loo.empty()) {
+        const size_t num_obs = data->getNumberOfObs();
+        vector<size_t> begin(num_obs, 0);
+        vector<size_t> end(num_obs, 0);
+        for (size_t obs = 0; obs < num_obs; ++obs) {
+            if (left_truncated) {
+                begin[obs] = static_cast<size_t>(distance(vimp_event_times.begin(),
+                  lower_bound(vimp_event_times.begin(), vimp_event_times.end(), data->getSurvivalEntryTime(obs))));
+            }
+            end[obs] = static_cast<size_t>(distance(vimp_event_times.begin(),
+              lower_bound(vimp_event_times.begin(), vimp_event_times.end(), times[obs])));
+        }
+        vimp_loo.reset(begin, end);
+        for (size_t i = 0; i < ntrees; ++i) {
+            SurvivalTree* tree = static_cast<SurvivalTree*>(trees[i].get());
+            const vector<size_t>& tree_oob_indices = vimp_oob_indices[i];
+            const vector<size_t>& tree_leaf_ids = vimp_leaf_ids[i];
+            if (tree_oob_indices.empty() || (left_truncated && !tree->censoringCurvesAvailable())) {
+                continue;
+            }
+            const vector<double>& tree_censoring_times = tree->getCensoringTimes();
+            const vector<vector<double>>& KM_censoring = tree->getKMCensoringFull();
+            #pragma omp parallel for schedule(static) num_threads(this->nworkers)
+            for (size_t j = 0; j < tree_oob_indices.size(); ++j) {
+                const size_t obs = tree_oob_indices[j];
+                const vector<double>& censoring = KM_censoring[tree_leaf_ids[j]];
+                for (size_t t = begin[obs]; t < end[obs]; ++t) {
+                    const size_t censoring_time_id = vimp_censoring_time_ids[t];
+                    vimp_loo.add(obs, t, censoring_time_id == tree_censoring_times.size() ? 1 : censoring[censoring_time_id]);
+                }
+                if (ind[obs] == 1) {
+                    double censoring_before_event = 1;
+                    auto event_it = lower_bound(tree_censoring_times.begin(), tree_censoring_times.end(), times[obs]);
+                    if (event_it != tree_censoring_times.begin()) {
+                        censoring_before_event = censoring[static_cast<size_t>(distance(tree_censoring_times.begin(), event_it) - 1)];
+                    }
+                    vimp_loo.addEndpoint(obs, censoring_before_event);
+                }
+            }
+        }
+    }
+
     #pragma omp parallel for schedule(dynamic) num_threads(this->nworkers)
     for (size_t i = 0; i < ntrees; ++i) {
         SurvivalTree* tree = static_cast<SurvivalTree*>(trees[i].get());
@@ -604,7 +660,7 @@ const vector<double>& SurvivalForest::prepareVIMPBaseline(string error_type) {
 
         tree->prepareSurvivalProbabilities();
         (*baseline)[i] = computeVIMPProbabilityLoss(*tree, tree_leaf_ids, tree_leaf_ids, tree_oob_indices,
-          times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type, entry_data);
+          times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type, vimp_loo, entry_data);
     }
 
     return *baseline;
@@ -694,7 +750,7 @@ double SurvivalForest::computeVIMPPermute(size_t feature, int feature_seed, stri
 
         double shuffled_loss = computeVIMPProbabilityLoss(*tree, shuffled_leaf_ids, tree_leaf_ids,
           tree_oob_indices, times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type,
-          entry_data);
+          vimp_loo, entry_data);
         tree_vimp[i] = shuffled_loss - baseline[i];
         tree_valid[i] = 1;
     }
@@ -794,7 +850,7 @@ double SurvivalForest::computeVIMPRandom(size_t feature, int feature_seed, strin
 
         double random_loss = computeVIMPProbabilityLoss(*tree, random_leaf_ids, tree_leaf_ids,
           tree_oob_indices, times, ind, vimp_event_times, true_event_time_ids, vimp_censoring_time_ids, error_type,
-          entry_data);
+          vimp_loo, entry_data);
         tree_vimp[i] = random_loss - baseline[i];
         tree_weight[i] = 1;
     }

@@ -115,4 +115,89 @@ void weightedObservationProbabilityCurve(size_t num_censoring_times, const vecto
 size_t errorBlockRows(size_t num_obs, size_t row_size, size_t num_workers);
 size_t setErrorBlockRows(size_t rows);
 
+/*
+  Leave-one-tree-out observation probabilities for the Brier, Kullback-Leibler and spherical VIMP of survival and
+  multi-state forests. An out-of-bag observation is scored in a tree with the prediction of the leaf it is sent to,
+  which changes when a feature is permuted, while its weight 1 / H(t) must stay the same. The leaf of the scored tree
+  estimates H from the same sample as its own prediction, so weighting by that leaf favours the unpermuted prediction
+  and biases the importance of a feature that is independent of everything (up for left-truncated data, down for
+  right-censored data). The weight of observation i in tree b therefore uses the average of the leaf curves of the
+  other trees in which i is out of bag, which does not depend on the leaves of tree b.
+
+  For each observation the structure keeps the sum and the number of the available (non-NaN) leaf values of its
+  out-of-bag trees at the score-time positions [begin, end) at which it is under observation, and at its endpoint.
+  leaveOut() removes the value of the scored tree. Without another out-of-bag tree with a value it returns the scored
+  tree's own value, so a forest of one tree scores as before. If every curve equals 1 (no censoring and no
+  truncation), the result is exactly 1.
+*/
+class LeaveOneTreeOutCurves {
+public:
+    // observation i is scored with H(t) at the positions begin[i] <= t < end[i] (an empty range if end[i] <= begin[i])
+    void reset(const vector<size_t>& begin, const vector<size_t>& end) {
+        const size_t num_obs = begin.size();
+        begin_ = begin;
+        offset_.assign(num_obs + 1, 0);
+        for (size_t i = 0; i < num_obs; ++i) {
+            offset_[i + 1] = offset_[i] + (end[i] > begin[i] ? end[i] - begin[i] : 0);
+        }
+        sum_.assign(offset_[num_obs], 0.0);
+        count_.assign(offset_[num_obs], 0);
+        endpoint_sum_.assign(num_obs, 0.0);
+        endpoint_count_.assign(num_obs, 0);
+    }
+    void clear() {
+        vector<size_t>().swap(begin_);
+        vector<size_t>().swap(offset_);
+        vector<double>().swap(sum_);
+        vector<uint32_t>().swap(count_);
+        vector<double>().swap(endpoint_sum_);
+        vector<uint32_t>().swap(endpoint_count_);
+    }
+    bool empty() const {
+        return offset_.empty();
+    }
+    // the value h of one out-of-bag tree at position t of observation obs; different trees may add concurrently only
+    // for different observations
+    void add(size_t obs, size_t t, double h) {
+        if (std::isnan(h)) {
+            return;
+        }
+        const size_t k = offset_[obs] + t - begin_[obs];
+        sum_[k] += h;
+        ++count_[k];
+    }
+    void addEndpoint(size_t obs, double h) {
+        if (std::isnan(h)) {
+            return;
+        }
+        endpoint_sum_[obs] += h;
+        ++endpoint_count_[obs];
+    }
+    // the average over the other out-of-bag trees, given the scored tree's own value (NaN if it has none)
+    double leaveOut(size_t obs, size_t t, double own) const {
+        const size_t k = offset_[obs] + t - begin_[obs];
+        return leaveOutValue(sum_[k], count_[k], own);
+    }
+    double leaveOutEndpoint(size_t obs, double own) const {
+        return leaveOutValue(endpoint_sum_[obs], endpoint_count_[obs], own);
+    }
+
+private:
+    static double leaveOutValue(double sum, uint32_t count, double own) {
+        if (std::isnan(own)) {
+            return count > 0 ? sum / count : own;
+        }
+        if (count <= 1) {
+            return own;
+        }
+        return (sum - own) / (count - 1);
+    }
+    vector<size_t> begin_;
+    vector<size_t> offset_;
+    vector<double> sum_;
+    vector<uint32_t> count_;
+    vector<double> endpoint_sum_;
+    vector<uint32_t> endpoint_count_;
+};
+
 #endif // HELPER_H

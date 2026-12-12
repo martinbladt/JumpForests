@@ -98,6 +98,7 @@ private:
   vector<double> vimp_tree_kl;
   vector<double> vimp_event_times;
   vector<size_t> vimp_censoring_time_ids;
+  LeaveOneTreeOutCurves vimp_loo;               // H of the OOB observations summed over their OOB trees (probability scores)
   void prepareVIMPStructure();
   const vector<double>& prepareVIMPBaseline(string error_type);
 };

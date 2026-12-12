@@ -131,8 +131,9 @@ private:
   vector<vector<bool>> vimp_tree_uses_feature;                // whether a feature appears in an internal split (for skipping unnecessary paths)
   vector<vector<size_t>> vimp_leaf_cache_ids;                 // terminal node ID to compact cache entry for each tree
   vector<vector<vector<double>>> vimp_leaf_occupation_probs;  // compact reached-leaf occupation curves for each tree
-  vector<vector<vector<double>>> vimp_leaf_event_ipcw;        // compact original-leaf pre-endpoint IPCW curves
-  vector<vector<double>> vimp_oob_endpoint_ipcw;              // IPCW at the subject endpoint at each time (one vector for each tree)
+  vector<vector<vector<double>>> vimp_leaf_event_h;           // compact original-leaf observation probabilities H at the score times
+  vector<vector<double>> vimp_oob_endpoint_ipcw;              // leave-one-tree-out IPCW at the subject endpoint (one vector for each tree)
+  LeaveOneTreeOutCurves vimp_loo;                             // H of the OOB observations summed over their OOB trees
   bool vimp_baseline_ready = false;
   string vimp_baseline_error_type;
   vector<double> vimp_baseline_state_weights;

@@ -1914,8 +1914,17 @@ jfforest.error <- function(forest_list, new_data = NULL, jump_data = NULL, state
 #'   Nelson-Aalen estimators and initial distributions; their state weights
 #'   are always `1 / num_states` for Brier and spherical scores and 1 for
 #'   Kullback-Leibler loss, regardless of `state_weights` used during fitting.
-#'   Censoring weights from the unperturbed leaf assignments are retained
-#'   when evaluating perturbed predictions.
+#'   The censoring weight of an OOB observation in a tree is the same for the
+#'   unperturbed and the perturbed predictions, and it does not depend on the
+#'   leaf of that tree: it uses the observation's probability of being under
+#'   observation averaged over its other OOB trees (leave-one-tree-out).
+#'   Weights from the observation's own leaf would be estimated from the same
+#'   in-bag sample as the unperturbed prediction, which biases the importance
+#'   of a feature without effect (upwards under left truncation, downwards
+#'   under right censoring). An observation that is out of bag in no other
+#'   tree keeps the weight of its own leaf, so a one-tree forest uses its leaf
+#'   weights. Without censoring and truncation all weights are one over the
+#'   OOB sample size and the choice does not matter.
 #'
 #'   For survival and multi-state forests fitted to left-truncated data, the
 #'   weights are the inverse probabilities of being observed described in

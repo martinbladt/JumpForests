@@ -688,8 +688,9 @@ void MultistateForest::clearVIMPCache() {
     vimp_tree_uses_feature.clear();
     vimp_leaf_cache_ids.clear();
     vimp_leaf_occupation_probs.clear();
-    vimp_leaf_event_ipcw.clear();
+    vimp_leaf_event_h.clear();
     vimp_oob_endpoint_ipcw.clear();
+    vimp_loo.clear();
     vimp_baseline_ready = false;
     vimp_baseline_error_type.clear();
     vimp_baseline_state_weights.clear();
@@ -731,8 +732,10 @@ void MultistateForest::prepareVIMPCache() {
     vimp_oob_leaf_ids.resize(ntrees);
     vimp_leaf_cache_ids.resize(ntrees);
     vimp_leaf_occupation_probs.resize(ntrees);
-    vimp_leaf_event_ipcw.resize(ntrees);
+    vimp_leaf_event_h.resize(ntrees);
     vimp_oob_endpoint_ipcw.resize(ntrees);
+    // the observation probability of each OOB observation at its endpoint in its own leaf (NaN if not witnessed)
+    vector<vector<double>> endpoint_h(ntrees);
     vimp_tree_uses_feature.assign(ntrees, vector<bool>(data->getNumberOfFeatures(), false));
 
     // all trees in a forest share the same censoring grid and the exact H(t) and H(T-) lookup positions used by IPCW
@@ -773,7 +776,7 @@ void MultistateForest::prepareVIMPCache() {
         vector<size_t>& leaf_cache_ids = vimp_leaf_cache_ids[j];
         leaf_cache_ids.assign(tree_na.size(), no_leaf_cache_id);
         vector<vector<double>>& occupation_cache = vimp_leaf_occupation_probs[j];
-        vector<vector<double>>& event_ipcw_cache = vimp_leaf_event_ipcw[j];
+        vector<vector<double>>& event_h_cache = vimp_leaf_event_h[j];
         const vector<size_t>& tree_oob = vimp_oob_indices[j];
         const size_t num_oob_obs = tree_oob.size();
         const vector<vector<double>>& censoring_cache = tree->getKMCensoringFull();
@@ -811,34 +814,28 @@ void MultistateForest::prepareVIMPCache() {
             leaf_cache_ids[node] = cache_id;
             occupation_cache.push_back(
                 occupationProbabilitiesVIMP(tree_na[node], tree_init[node], num_states));
-            event_ipcw_cache.push_back(vector<double>(num_vimp_times, 0));
-            vector<double>& event_ipcw = event_ipcw_cache.back();
+            event_h_cache.push_back(vector<double>(num_vimp_times, 1.0));
+            vector<double>& event_h = event_h_cache.back();
             for (size_t t = 0; t < num_vimp_times; ++t) {
-                // here the weight is computed; if censoring does not occur (== no_censoring_id),
-                // then the weight is 1/n, otherwise 1 / nH(t) (the subject is still at risk)
+                // the leaf's probability of being under observation H(t), which is 1 before the first censoring time
+                // (no_censoring_id); the weight 1 / nH(t) is formed when scoring, from the leave-one-tree-out average
                 size_t censoring_id = event_censoring_ids[t];
-                double censoring = censoring_id == no_censoring_id ?
-                    1.0 : censoring_cache[node][censoring_id];  // recall censoring_cache is the KM estimator
-                if (censoring > 0) {
-                    event_ipcw[t] = 1.0 / (static_cast<double>(num_oob_obs) * censoring);
+                if (censoring_id != no_censoring_id) {
+                    event_h[t] = censoring_cache[node][censoring_id];
                 }
             }
         }
 
-        // repeat the logic but for the endpoint, here the IPCW weight is 1 / nH(T_i-) after an observed absorption
-        vector<double>& endpoint_ipcw = vimp_oob_endpoint_ipcw[j];
-        endpoint_ipcw.resize(tree_oob.size(), 0);
+        // repeat the logic but for the endpoint, where the IPCW weight is 1 / nH(T_i-) after an observed absorption
+        vector<double>& tree_endpoint_h = endpoint_h[j];
+        tree_endpoint_h.assign(tree_oob.size(), numeric_limits<double>::quiet_NaN());
         for (size_t row = 0; row < tree_oob.size(); ++row) {
             size_t obs_id = tree_oob[row];
             if (!endpoint_witnessed[obs_id]) {
                 continue;
             }
             size_t censoring_id = endpoint_censoring_ids[obs_id];
-            double censoring = censoring_id == no_censoring_id ?
-                1.0 : censoring_cache[leaf_ids[row]][censoring_id];
-            if (censoring > 0) {
-                endpoint_ipcw[row] = 1.0 / (static_cast<double>(tree_oob.size()) * censoring);
-            }
+            tree_endpoint_h[row] = censoring_id == no_censoring_id ? 1.0 : censoring_cache[leaf_ids[row]][censoring_id];
         }
 
         /*
@@ -860,6 +857,44 @@ void MultistateForest::prepareVIMPCache() {
         if (!error.empty()) {
             clearVIMPCache();
             throw runtime_error(error);
+        }
+    }
+
+    /*
+      leave-one-tree-out observation probabilities (see LeaveOneTreeOutCurves in helper.h): the weight of an OOB
+      observation in a tree uses H averaged over its other scorable OOB trees, so that it is the same whichever leaf of
+      the tree the observation is sent to. The trees are added one at a time; within a tree the OOB observations differ
+    */
+    vimp_loo.reset(vimp_entry_event_ids, vimp_first_endpoint_event_ids);
+    for (size_t j = 0; j < ntrees; ++j) {
+        if (!vimp_tree_scorable[j]) {
+            continue;
+        }
+        const vector<size_t>& tree_oob = vimp_oob_indices[j];
+        const vector<size_t>& leaf_ids = vimp_oob_leaf_ids[j];
+        #pragma omp parallel for schedule(static) num_threads(this->nworkers)
+        for (size_t row = 0; row < tree_oob.size(); ++row) {
+            const size_t obs_id = tree_oob[row];
+            const vector<double>& event_h = vimp_leaf_event_h[j][vimp_leaf_cache_ids[j][leaf_ids[row]]];
+            for (size_t t = vimp_entry_event_ids[obs_id]; t < vimp_first_endpoint_event_ids[obs_id]; ++t) {
+                vimp_loo.add(obs_id, t, event_h[t]);
+            }
+            vimp_loo.addEndpoint(obs_id, endpoint_h[j][row]);
+        }
+    }
+    for (size_t j = 0; j < ntrees; ++j) {
+        const vector<size_t>& tree_oob = vimp_oob_indices[j];
+        vector<double>& endpoint_ipcw = vimp_oob_endpoint_ipcw[j];
+        endpoint_ipcw.assign(tree_oob.size(), 0);
+        for (size_t row = 0; row < tree_oob.size(); ++row) {
+            const size_t obs_id = tree_oob[row];
+            if (!endpoint_witnessed[obs_id]) {
+                continue;
+            }
+            const double h = vimp_loo.leaveOutEndpoint(obs_id, endpoint_h[j][row]);
+            if (h > 0) {
+                endpoint_ipcw[row] = 1.0 / (static_cast<double>(tree_oob.size()) * h);
+            }
         }
     }
 
@@ -895,15 +930,21 @@ void MultistateForest::prepareVIMPBaseline(const string& error_type, const vecto
             size_t leaf_id = vimp_oob_leaf_ids[j][row];
             size_t cache_id = vimp_leaf_cache_ids[j][leaf_id];
             const vector<double>& occupation = vimp_leaf_occupation_probs[j][cache_id];
-            const vector<double>& event_ipcw = vimp_leaf_event_ipcw[j][cache_id];
+            const vector<double>& event_h = vimp_leaf_event_h[j][cache_id];
             size_t first_endpoint_event = vimp_first_endpoint_event_ids[obs_id];
+            const double num_oob_obs = static_cast<double>(vimp_oob_indices[j].size());
 
             // the state is not observed (and has no weight) before the entry time
             for (size_t t = vimp_entry_event_ids[obs_id]; t < num_vimp_times; ++t) {
-                // if t is before the endpoint, the IPCW weight is in the vimp_leaf_event_ipcw vector,
-                // otherwise in the vimp_oob_endpoint_ipcw vector
-                double ipcw = t < first_endpoint_event ? event_ipcw[t] :
-                    (vimp_uncensored[obs_id] ? vimp_oob_endpoint_ipcw[j][row] : 0.0);
+                // before the endpoint the IPCW weight is 1 / nH(t) with the leave-one-tree-out H, afterwards it is in
+                // the vimp_oob_endpoint_ipcw vector
+                double ipcw;
+                if (t < first_endpoint_event) {
+                    const double h = vimp_loo.leaveOut(obs_id, t, event_h[t]);
+                    ipcw = h > 0 ? 1.0 / (num_oob_obs * h) : 0.0;
+                } else {
+                    ipcw = vimp_uncensored[obs_id] ? vimp_oob_endpoint_ipcw[j][row] : 0.0;
+                }
                 if (ipcw == 0) {
                     continue;
                 }
@@ -993,7 +1034,7 @@ double MultistateForest::computeVIMPForLeafAssignments(size_t tree_id, const vec
     const size_t no_leaf_cache_id = numeric_limits<size_t>::max();
     vector<size_t>& leaf_cache_ids = vimp_leaf_cache_ids[tree_id];
     vector<vector<double>>& occupation_cache = vimp_leaf_occupation_probs[tree_id];
-    vector<vector<double>>& event_ipcw_cache = vimp_leaf_event_ipcw[tree_id];
+    vector<vector<double>>& event_h_cache = vimp_leaf_event_h[tree_id];
     const vector<vector<double>>& tree_na = tree->getNA();
     const vector<vector<double>>& tree_init = tree->getInitDist();
 
@@ -1007,8 +1048,8 @@ double MultistateForest::computeVIMPForLeafAssignments(size_t tree_id, const vec
             leaf_cache_ids[leaf_id] = occupation_cache.size();
             occupation_cache.push_back(
                 occupationProbabilitiesVIMP(tree_na[leaf_id], tree_init[leaf_id], num_states));
-            // perturbed leaves only need occupation probabilities; keep cache indices aligned with an empty IPCW entry
-            event_ipcw_cache.push_back(vector<double>());
+            // perturbed leaves only need occupation probabilities; keep cache indices aligned with an empty H entry
+            event_h_cache.push_back(vector<double>());
         }
     }
 
@@ -1024,13 +1065,17 @@ double MultistateForest::computeVIMPForLeafAssignments(size_t tree_id, const vec
         // the state is not observed (and has no weight) before the entry time
         for (size_t t = vimp_entry_event_ids[obs_id]; t < num_score_event_times; ++t) {
             /*
-              if we are below the endpoint, use the IPCW value from before the event, otherwise, if the
-              observation is uncensored, use the endpoint IPCW value, and if the event is censored, the 
-              weight is zero, and the observation contributes zero to the score
+              below the endpoint the weight is 1 / nH(t) with the leave-one-tree-out H of the observation, which is
+              the same whichever leaf the observation is sent to; after the endpoint it is the endpoint IPCW value if
+              the observation is uncensored, and zero if it is censored, so that it contributes zero to the score
             */
-            double ipcw = t < vimp_first_endpoint_event_ids[obs_id] ?
-                event_ipcw_cache[original_cache_id][t] :
-                (vimp_uncensored[obs_id] ? vimp_oob_endpoint_ipcw[tree_id][row] : 0.0);
+            double ipcw;
+            if (t < vimp_first_endpoint_event_ids[obs_id]) {
+                const double h = vimp_loo.leaveOut(obs_id, t, event_h_cache[original_cache_id][t]);
+                ipcw = h > 0 ? 1.0 / (static_cast<double>(tree_oob.size()) * h) : 0.0;
+            } else {
+                ipcw = vimp_uncensored[obs_id] ? vimp_oob_endpoint_ipcw[tree_id][row] : 0.0;
+            }
             if (ipcw == 0) {
                 continue;
             }
